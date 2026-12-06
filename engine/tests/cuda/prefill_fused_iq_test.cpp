@@ -197,6 +197,19 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
                    : tq_type(t) ? 0.003f : 0.0008f;
     std::uniform_real_distribution<float> sc(lo, 6.0f * lo);
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
+    if (t == GGML_TYPE_IQ1_M) {
+        for (size_t b = 0; b < nb; ++b) {
+            const uint16_t h = (uint16_t) ggml_fp32_to_fp16(sc(rng));
+            uint16_t sv[4];
+            std::memcpy(sv, m + b * bs + 48, 8);
+            sv[0] = (sv[0] & 0x0FFFu) | ((h & 0x000Fu) << 12);
+            sv[1] = (sv[1] & 0x0FFFu) | ((h & 0x00F0u) << 8);
+            sv[2] = (sv[2] & 0x0FFFu) | ((h & 0x0F00u) << 4);
+            sv[3] = (sv[3] & 0x0FFFu) | (h & 0xF000u);
+            std::memcpy(m + b * bs + 48, sv, 8);
+        }
+        return;
+    }
     if (t == GGML_TYPE_NVFP4) {   // four UE4M3 scale bytes then 32 bytes of codes: scales 0x28..0x58 (2^-2 .. 2^4 raw, finite, bit 7 clear), the codes as drawn
         std::uniform_int_distribution<int> ub(0x28, 0x58);
         for (size_t b = 0; b < nb; ++b)
@@ -1191,6 +1204,7 @@ int main(int argc, char** argv) {
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, "IQ down IQ2_S"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, "IQ down IQ3_XXS"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ down IQ3_S"},
+            {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, "IQ1_M / IQ2_XXS"},
             // NVFP4 (ModelOpt packs: gate/up and down NVFP4, the blob's tail = the per-expert scales); STRATA_PF_FUSED=1 as the test sets it; CUDA sm_80+; against the reference alone
             {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
