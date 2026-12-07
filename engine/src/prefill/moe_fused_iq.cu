@@ -3132,7 +3132,10 @@ const DevInfo& dev_info() {
         int o2 = 1 << 20;
         const bool ok2 = setup_nt<T_IQ2_XXS, true>(o2) && setup_nt<T_IQ2_XS, true>(o2) && setup_nt<T_IQ2_S, true>(o2) &&
                          setup_nt<T_IQ3_XXS, true>(o2) && setup_nt<T_IQ3_S, true>(o2) && setup_nt<T_IQ4_XS, true>(o2) &&
+                         setup_nt<T_IQ1_M, true>(o2) &&
                          setup_nt<T_Q2_0, false>(o2) && setup_nt<T_IQ4_NL, false>(o2) &&
+                         setup_nt<T_IQ2_XXS, false>(o2) && setup_nt<T_IQ2_XS, false>(o2) && setup_nt<T_IQ2_S, false>(o2) &&
+                         setup_nt<T_IQ3_XXS, false>(o2) && setup_nt<T_IQ3_S, false>(o2) && setup_nt<T_IQ4_XS, false>(o2) &&
                          (!d.q2n || setup_nt<T_Q2_0, true>(o2));   // (the Q2_0 gate/up of STRATA_PF_FUSED_Q2N=1 too)
         d.occ_nt = ok2 ? o2 : 0;
         if (!ok2) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_NT=256 is not available here\n");
@@ -3334,7 +3337,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
 #else
-    if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
+    if (iq_down_format(t)) return d.occ_iq_down > 0 && !d.ws;
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
     if (t == T_TQK7 || t == T_TQ2_T) return d.tq;   // STRATA_PF_FUSED_TQ=1 (behind a trellis gate/up only: native_supported)
@@ -4169,7 +4172,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)
     const bool q50 = g.d_type == T_Q5_0 || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.d_type == T_Q5_1 || g.d_type == T_Q8_0 ||
-                     g.gu_type == T_IQ1_M || is_tq(g.gu_type) || is_tq(g.d_type) || g.gu_type == T_NVFP4;
+                     is_tq(g.gu_type) || is_tq(g.d_type) || g.gu_type == T_NVFP4;
 #else
     constexpr bool q50 = false;
 #endif
@@ -4188,6 +4191,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(2)), (int64_t) d.sms * occ);
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(2)), (int64_t) d.sms * occ);
     switch (g.gu_type) {
+        case T_IQ1_M: launch<T_IQ1_M, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ2_XXS: launch<T_IQ2_XXS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ2_XS: launch<T_IQ2_XS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ2_S: launch<T_IQ2_S, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
@@ -4196,8 +4200,16 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
         case T_Q2_0: launch<T_Q2_0, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         default: launch<T_IQ4_XS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
     }
-    if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s);
-    else launch<T_IQ4_NL, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s);
+    switch (g.d_type) {
+        case T_Q2_0: launch<T_Q2_0, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ2_XXS: launch<T_IQ2_XXS, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ2_XS: launch<T_IQ2_XS, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ2_S: launch<T_IQ2_S, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ3_XXS: launch<T_IQ3_XXS, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ3_S: launch<T_IQ3_S, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ4_XS: launch<T_IQ4_XS, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        default: launch<T_IQ4_NL, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+    }
     ck(cudaGetLastError(), "experts_native (NT = 256)");
 }
 #endif
