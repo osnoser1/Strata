@@ -2643,7 +2643,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(M m, float* __
         ssg[(z0 + t) * Q8_NKC + kc] = s;
     }
     if (nrows == 0) return;
-    if constexpr (kZ) {
+    if constexpr (kZ || (RPW > 1 && P <= 4)) {
         // cuda (wide64): the full row groups with the steps outside the rows - each xs float4 read once a step for the RPW
         // rows (the loop below reads it again for every row).  Every acc[r][k] takes the same fmaf chain (steps
         // ascending, x y z w), the same tsum and the same store: bitwise the loop below.

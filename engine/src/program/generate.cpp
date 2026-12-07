@@ -9017,7 +9017,6 @@ int main(int argc, char** argv) {
                         : multi_gpu || !stages.empty() ? "it supports one GPU only"
                         : o.batch > 0 ? "it does not support --batch"
                         : o.pipeline_windows > 0 ? "it does not support --pipeline-windows"
-                        : o.short_read > 0 ? "it needs --short-read 0"
                         : o.expert_cache != 1 && o.expert_cache >= 0 ? "it needs --expert-cache 1 or auto"
                         : (o.mtp.empty() && !df2_alias_ok) ? "it needs --mtp or --draft dflash2 with --mtp-draft-vocab"
                         : !native_head.loaded() ? "it needs the native output head"
@@ -16450,7 +16449,7 @@ int main(int argc, char** argv) {
                 const int32_t* r = a_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -20310,7 +20309,8 @@ int main(int argc, char** argv) {
                 return 0;
             };
             if (mtp_room_open && room_close("left open") != 0) return 1;
-            if (o.prefill_head_alias && native_head.loaded()) {
+            auto head_alias_acquire = [&]() -> int {
+                if (!o.prefill_head_alias || !native_head.loaded()) return 0;
                 const auto head_t0 = Clock::now();
                 native_head.unload();
                 sp.reset();
@@ -20321,7 +20321,9 @@ int main(int argc, char** argv) {
                 arm_prompt_helpers();   // the rebuild above dropped them (they live inside the layout)
                 std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
-            }
+                return 0;
+            };
+            if (kvg.on && head_alias_acquire() != 0) return 1;
             auto kv_quiesce = adapt_quiesce;
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
@@ -22898,6 +22900,7 @@ int main(int argc, char** argv) {
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
+                if (win && o.prefill_head_alias && !native_head.loaded() && head_restore() != 0) return 1;
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
@@ -22906,6 +22909,7 @@ int main(int argc, char** argv) {
                 // another, and the loan decides which experts are read in place: bits)
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
+                if (!win && head_alias_acquire() != 0) return 1;
                 if (!win && !lend(to - at, err, plan_lend)) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;

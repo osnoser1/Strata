@@ -689,8 +689,10 @@ inline void iq1s_step(const uint8_t* qs, const uint8_t* qh_bytes, __m512i ls8, _
     const uint32_t q0 = u32(qs + 8 * J), q1 = u32(qs + 8 * J + 4), h01 = u32(qh_bytes + 4 * J);
     const uint64_t p0 = _pdep_u64(q0, 0x00ff00ff00ff00ffULL) | _pdep_u64(h01 & 0xffffu, 0x0700070007000700ULL);
     const uint64_t p1 = _pdep_u64(q1, 0x00ff00ff00ff00ffULL) | _pdep_u64(h01 >> 16, 0x0700070007000700ULL);
-    const __m512i g = tab8_u64(iq1s_grid, p0 & 0x7ff, (p0 >> 16) & 0x7ff, (p0 >> 32) & 0x7ff, (p0 >> 48) & 0x7ff,
-                               p1 & 0x7ff, (p1 >> 16) & 0x7ff, (p1 >> 32) & 0x7ff, (p1 >> 48) & 0x7ff);
+    const __m512i g = gather
+        ? gather64(_mm256_cvtepu16_epi32(_mm_set_epi64x((long long) p1, (long long) p0)), iq1s_grid)
+        : tab8_u64(iq1s_grid, p0 & 0x7ff, (p0 >> 16) & 0x7ff, (p0 >> 32) & 0x7ff, (p0 >> 48) & 0x7ff,
+                   p1 & 0x7ff, (p1 >> 16) & 0x7ff, (p1 >> 32) & 0x7ff, (p1 >> 48) & 0x7ff);
     const __mmask64 nz = _mm512_test_epi8_mask(g, g);
     const __mmask64 gn = _mm512_movepi8_mask(g);
     const __m512i ag_ls = _mm512_maskz_mov_epi8(nz, ls8);
@@ -957,8 +959,10 @@ inline void iq1m_step(const uint8_t* b, int j, __m512i sc512, __m512i sc_idx, __
     const uint32_t q0 = u32(b + 8 * j), q1 = u32(b + 8 * j + 4), h32 = u32(b + 32 + 4 * j);
     const uint64_t p0 = _pdep_u64(q0, 0x00ff00ff00ff00ffULL) | _pdep_u64(h32 & 0x7777u, 0x0f000f000f000f00ULL);
     const uint64_t p1 = _pdep_u64(q1, 0x00ff00ff00ff00ffULL) | _pdep_u64((h32 >> 16) & 0x7777u, 0x0f000f000f000f00ULL);
-    const __m512i g = tab8_u64(iq1s_grid, p0 & 0x7ff, (p0 >> 16) & 0x7ff, (p0 >> 32) & 0x7ff, (p0 >> 48) & 0x7ff,
-                               p1 & 0x7ff, (p1 >> 16) & 0x7ff, (p1 >> 32) & 0x7ff, (p1 >> 48) & 0x7ff);
+    const __m512i g = gather
+        ? gather64(_mm256_cvtepu16_epi32(_mm_set_epi64x((long long) p1, (long long) p0)), iq1s_grid)
+        : tab8_u64(iq1s_grid, p0 & 0x7ff, (p0 >> 16) & 0x7ff, (p0 >> 32) & 0x7ff, (p0 >> 48) & 0x7ff,
+                   p1 & 0x7ff, (p1 >> 16) & 0x7ff, (p1 >> 32) & 0x7ff, (p1 >> 48) & 0x7ff);
     const __m512i sc16 = _mm512_permutexvar_epi16(sc_idx, sc512);
     const __m512i sc8 = _mm512_or_si512(sc16, _mm512_slli_epi16(sc16, 8));
     const __mmask32 dneg = (__mmask32) (_pdep_u32(_pext_u32(h32, 0x88888888u), 0x11111111u) * 15u);
