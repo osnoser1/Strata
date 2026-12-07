@@ -2562,16 +2562,41 @@ __global__ void moe_shared_init_kernel(const float* __restrict__ shared, const f
     if (i >= T * N) return;
     acc[i] = shared[i] * sigm(sg[i / N]);
 }
-// grid (n_u, ceil(N / 256)): one token of the group per block row, its rows summed in order
+// grid (n_u, 1), block (512): one token of the group per block, float4 vectorized for N=2048 (fallback scalar for other N)
 __global__ void moe_scatter_add_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ u_tok,
                                        const int32_t* __restrict__ u_off, const int32_t* __restrict__ u_rows,
                                        const float* __restrict__ u_w, float* __restrict__ acc) {
     const int64_t u = blockIdx.x;
-    const int64_t d = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
-    if (d >= N) return;
-    float s = 0.0f;
-    for (int32_t j = u_off[u]; j < u_off[u + 1]; ++j) s = fmaf(u_w[j], Dm[(int64_t) u_rows[j] * N + d], s);
-    acc[(int64_t) u_tok[u] * N + d] += s;
+    const int32_t j0 = u_off[u], j1 = u_off[u + 1];
+    if (j0 >= j1) return;
+    const int64_t tok = u_tok[u];
+    const int64_t d4 = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if constexpr ((N & 3) == 0) {
+        if (d4 >= N / 4) return;
+        float4* __restrict__ acc4 = reinterpret_cast<float4*>(acc + tok * N);
+        const float4 cur = acc4[d4];
+        if (j1 - j0 == 1) {
+            const float w = u_w[j0];
+            const float4 v = reinterpret_cast<const float4*>(Dm + (int64_t) u_rows[j0] * N)[d4];
+            acc4[d4] = make_float4(cur.x + fmaf(w, v.x, 0.0f), cur.y + fmaf(w, v.y, 0.0f), cur.z + fmaf(w, v.z, 0.0f), cur.w + fmaf(w, v.w, 0.0f));
+            return;
+        }
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+        for (int32_t j = j0; j < j1; ++j) {
+            const float w = u_w[j];
+            const float4 v = reinterpret_cast<const float4*>(Dm + (int64_t) u_rows[j] * N)[d4];
+            sx = fmaf(w, v.x, sx);
+            sy = fmaf(w, v.y, sy);
+            sz = fmaf(w, v.z, sz);
+            sw = fmaf(w, v.w, sw);
+        }
+        acc4[d4] = make_float4(cur.x + sx, cur.y + sy, cur.z + sz, cur.w + sw);
+    } else {
+        if (d4 >= N) return;
+        float s = 0.0f;
+        for (int32_t j = j0; j < j1; ++j) s = fmaf(u_w[j], Dm[(int64_t) u_rows[j] * N + d4], s);
+        acc[tok * N + d4] += s;
+    }
 }
 
 // ---------------------------------------------------------------- QSA helpers
@@ -3643,8 +3668,15 @@ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream) {
     if (n_u <= 0) return;
-    const dim3 grid((unsigned) n_u, (unsigned) ((N + 255) / 256));
-    moe_scatter_add_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
+    if constexpr ((N & 3) == 0) {
+        const int64_t n4 = N / 4;
+        const int threads = n4 <= 512 ? (int) ((n4 + 31) & ~31) : 256;
+        const dim3 grid((unsigned) n_u, (unsigned) ((n4 + threads - 1) / threads));
+        moe_scatter_add_kernel<<<grid, (unsigned) threads, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
+    } else {
+        const dim3 grid((unsigned) n_u, (unsigned) ((N + 255) / 256));
+        moe_scatter_add_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
+    }
     check("moe_scatter_add");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {

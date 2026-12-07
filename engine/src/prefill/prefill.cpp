@@ -8838,9 +8838,24 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // the MoE scratch caps a group's rows (STRATA_PF_GROUP_SCRATCH: GU/H/Hq hold group_cap rows, not T*K)
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
     bool fz = false;   // a layer's groups run on the fused kernels: the super-chunk's int8 rows (LmBufs::xa)
-    for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0);
+    bool all_fz = g.n_layers > 0;
+    {
+        const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+        constexpr int kTypeNvfp4Check = (int) strata::quant::Type::NVFP4;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const bool fl = lm_fused_layer(l, m.group_cap > 0);
+            if (fl) fz = true;
+            else all_fz = false;
+            if (fl && l < (int64_t) lay.fmt.size()) {
+                const auto& f = lay.fmt[(size_t) l];
+                if (!f.had_gu && !f.had_d && f.gu_type == kTypeNvfp4Check && f.d_type == kTypeNvfp4Check && fp4_tc::wanted())
+                    all_fz = false;
+            }
+        }
+    }
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
-        const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
+        const uint64_t per = (uint64_t) ((all_fz ? N : 2 * N) + HC + 2 * K) * 4 + (all_fz ? 0 : (uint64_t) N * 2) +
+                             (r_dev ? (uint64_t) D * 4 : 0);
         return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
                (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
     };
@@ -8907,9 +8922,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.dev = d;
     uint8_t* q = (uint8_t*) d;
     auto carve_b = [&](size_t b) { uint8_t* p = q; q += (b + 255) & ~(size_t) 255; return p; };
-    lb.mixed = (float*) carve_b((size_t) s_use * N * 4);
+    lb.mixed = all_fz ? nullptr : (float*) carve_b((size_t) s_use * N * 4);
     lb.acc = (float*) carve_b((size_t) s_use * N * 4);
-    lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
+    lb.mixed_h = all_fz ? nullptr : (uint16_t*) carve_b((size_t) s_use * N * 2);
     lb.inj = (float*) carve_b((size_t) s_use * HC * 4);
     lb.ids = (int32_t*) carve_b((size_t) s_use * K * 4);
     lb.w = (float*) carve_b((size_t) s_use * K * 4);
@@ -9168,6 +9183,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         ~Restore() { m.R = R; m.mixed = mixed; m.inj = inj; m.mixed_h = mixed_h; }
     } restore{m, m.R, m.mixed, m.inj, m.mixed_h};
     float* const R_chunk = m.R;
+    float* const mixed_chunk = m.mixed;
+    uint16_t* const mixed_h_chunk = m.mixed_h;
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     double ms_attn = 0, ms_experts = 0, ms_host_tables = 0, ms_wait_a = 0;
     // the layer-major walk counts the MODEL's experts (g.n_expert, 256 in a GSQ-RCO Coder pack), not the compiled shape's NE: a phantom expert 256.. asked the stager for a blob the pack does not have (#5104, #6018)
@@ -9443,7 +9460,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             constexpr int kTypeNvfp4Lm = (int) strata::quant::Type::NVFP4;
             lm_fp4 = !f.had_gu && !f.had_d && f.gu_type == kTypeNvfp4Lm && f.d_type == kTypeNvfp4Lm && fp4_tc::wanted();
             if (lm_fp4) fp4_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
-            else fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
+            else if (lb.mixed) fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
         }
         mmq::GatherGroup gg;
         int gg_slots[MMQ_GROUP];
@@ -9676,6 +9693,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             int64_t qsa_index = 0, gdn_index = 0;
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
+            int64_t kv_staged_seg = -1;
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
                 core::progress_beat();
@@ -9699,10 +9717,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         cudaStreamWaitEvent(cs, lb.ev_out[c & 1], 0);   // its last download (sub-chunk c - 2) is done
                     }
                 }
-                m.mixed = lb.mixed + t0 * N;
-                m.mixed_h = lb.mixed_h + t0 * N;   // the FFN half's FP16 rows stay for the layer's FP16 expert pass
+                m.mixed = lb.mixed ? lb.mixed + t0 * N : mixed_chunk;
+                m.mixed_h = lb.mixed_h ? lb.mixed_h + t0 * N : mixed_h_chunk;   // per-subchunk when all layers are fused
                 m.inj = lb.inj + t0 * HC;
                 float* const acc = lb.acc + t0 * N;
+                bool normed = false;
                 if (l == 0) {
                     // ---- embeddings, broadcast to the four streams (run_impl's C-4 batched gather, else per token)
                     pt.mark(kPfStart, cs);
@@ -9750,7 +9769,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
-                    gr_write(m.R, acc, m.inj, HC, T, cs);
+                    bool can_fuse_norm = l < LE && !(l == 1 && ple_on) && !strata::kernels::cvec().covers(l - 1) && !gr_unfused();
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (tap_on && tap_slot[(size_t) (l - 1)] >= 0) can_fuse_norm = false;
+#endif
+                    const core::WeightRef* wnn = can_fuse_norm ? m.wt->find(core::LayerView(*m.wt, l).name("hc_attn_norm.weight")) : nullptr;
+                    if (wnn && wnn->data) {
+                        gr_write_norm_rs(m.R, acc, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
+                        normed = true;
+                    } else {
+                        gr_write(m.R, acc, m.inj, HC, T, cs);
+                    }
                     if (strata::kernels::cvec().covers(l - 1))
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -9874,7 +9903,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         return false;
                     }
                 }
-                bool normed = false;
                 for (int half = 0; half < 2; ++half) {
                     // ---- the hyper-connection read of this half (run_impl's)
                     const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -9901,11 +9929,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     normed = false;
                     if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
-                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
+                    bool upmixed = false;
+                    if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
+                        !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+                        wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
+                        upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
+                                           m.mixed, m.mixed_bf, m.mixed_h, T, cs);
+                    }
+                    if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
                     if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
-                    if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
+                    if (upmixed) {
+                    } else if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
+                    if (half == 1 && !lb.mixed && lb.xa) {
+                        fused::quantize_act_native(m.mixed, T, N, lb.xa + fused::act_bytes(t0, N), cs);
+                    }
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
@@ -9963,11 +10002,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
                         const bool staged = st.kv_mode == 1;
-                        if (staged) {
+                        if (staged && sub.seg != kv_staged_seg) {
                             pt.mark(kPfKvStage, cs);
                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                                                 core::qsa_kv_format(st),
                                                                 (p0 + s.page_size - 1) / s.page_size, s, cs);
+                            kv_staged_seg = sub.seg;
                             pt.mark(kPfQsa, cs);
                         }
 #if defined(STRATA_USE_HIP)

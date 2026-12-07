@@ -291,13 +291,107 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
 }
 
 template <int TY, int NT, bool Singleton = false, typename Dec = Fmt<TY>>
+inline void row_dot2(const uint8_t* row0, const uint8_t* row1, int nblocks, const block_q8_K* const* y, float* res0, float* res1) {
+    using Acc = typename RowAccumulator<Singleton>::Type;
+    Acc accf0[NT], accf1[NT];
+    for (int t = 0; t < NT; ++t) {
+        if constexpr (Singleton) {
+            accf0[t] = _mm256_setzero_ps();
+            accf1[t] = _mm256_setzero_ps();
+        } else {
+            accf0[t] = _mm512_setzero_ps();
+            accf1[t] = _mm512_setzero_ps();
+        }
+    }
+    const __m512i zero = _mm512_setzero_si512();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk0 = row0 + (size_t) i * Dec::bytes;
+        const uint8_t* blk1 = row1 + (size_t) i * Dec::bytes;
+        if (prefetch_ahead > 0) {
+            const uint8_t* a0 = blk0 + (size_t) prefetch_ahead;
+            const uint8_t* a1 = blk1 + (size_t) prefetch_ahead;
+            _mm_prefetch((const char*) a0, _MM_HINT_T0);
+            _mm_prefetch((const char*) a0 + 64, _MM_HINT_T0);
+            _mm_prefetch((const char*) a1, _MM_HINT_T0);
+            _mm_prefetch((const char*) a1 + 64, _MM_HINT_T0);
+        }
+        __m512i acci0[NT], acci1[NT];
+        for (int t = 0; t < NT; ++t) {
+            acci0[t] = _mm512_setzero_si512();
+            acci1[t] = _mm512_setzero_si512();
+        }
+        for (int j = 0; j < 4; ++j) {
+            __m512i g0, sc0, g1, sc1;
+            __mmask64 m0, m1;
+            Dec::decode(blk0, j, g0, m0, sc0);
+            Dec::decode(blk1, j, g1, m1, sc1);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
+                const __m512i ys0 = _mm512_mask_sub_epi8(yv, m0, zero, yv);
+                const __m512i ys1 = _mm512_mask_sub_epi8(yv, m1, zero, yv);
+                acci0[t] = _mm512_dpwssd_epi32(acci0[t], _mm512_maddubs_epi16(g0, ys0), sc0);
+                acci1[t] = _mm512_dpwssd_epi32(acci1[t], _mm512_maddubs_epi16(g1, ys1), sc1);
+            }
+        }
+        if constexpr (Singleton) {
+            const float dx0 = h2f(u16(blk0)), dx1 = h2f(u16(blk1));
+            for (int t = 0; t < NT; ++t) {
+                const float dy = y[t][i].d;
+                const __m256i f0 = _mm256_add_epi32(_mm512_castsi512_si256(acci0[t]), _mm512_extracti64x4_epi64(acci0[t], 1));
+                const __m256i f1 = _mm256_add_epi32(_mm512_castsi512_si256(acci1[t]), _mm512_extracti64x4_epi64(acci1[t], 1));
+                accf0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * dy), _mm256_cvtepi32_ps(f0), accf0[t]);
+                accf1[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * dy), _mm256_cvtepi32_ps(f1), accf1[t]);
+            }
+        } else {
+            const float dx0 = h2f(u16(blk0)) * Dec::K, dx1 = h2f(u16(blk1)) * Dec::K;
+            for (int t = 0; t < NT; ++t) {
+                const float dy = y[t][i].d;
+                accf0[t] = _mm512_fmadd_ps(_mm512_set1_ps(dx0 * dy), _mm512_cvtepi32_ps(acci0[t]), accf0[t]);
+                accf1[t] = _mm512_fmadd_ps(_mm512_set1_ps(dx1 * dy), _mm512_cvtepi32_ps(acci1[t]), accf1[t]);
+            }
+        }
+    }
+    if constexpr (Singleton) {
+        for (int t = 0; t < NT; ++t) {
+            __m128 s0 = _mm256_extractf128_ps(accf0[t], 1);
+            s0 = _mm_add_ps(s0, _mm256_castps256_ps128(accf0[t]));
+            s0 = _mm_add_ps(s0, _mm_movehl_ps(s0, s0));
+            s0 = _mm_add_ss(s0, _mm_movehdup_ps(s0));
+            res0[t] = Dec::K * _mm_cvtss_f32(s0);
+            __m128 s1 = _mm256_extractf128_ps(accf1[t], 1);
+            s1 = _mm_add_ps(s1, _mm256_castps256_ps128(accf1[t]));
+            s1 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
+            s1 = _mm_add_ss(s1, _mm_movehdup_ps(s1));
+            res1[t] = Dec::K * _mm_cvtss_f32(s1);
+        }
+    } else {
+        for (int t = 0; t < NT; ++t) {
+            res0[t] = _mm512_reduce_add_ps(accf0[t]);
+            res1[t] = _mm512_reduce_add_ps(accf1[t]);
+        }
+    }
+}
+
+template <int TY, int NT, bool Singleton = false, typename Dec = Fmt<TY>>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
+    int r = r0;
+    if constexpr (NT <= 3) {
+        float g0[NT], g1[NT], u0[NT], u1[NT];
+        for (; r + 1 < r1; r += 2) {
+            row_dot2<TY, NT, Singleton, Dec>(blob + (size_t) r * gu_row, blob + (size_t) (r + 1) * gu_row, nb, y, g0, g1);
+            row_dot2<TY, NT, Singleton, Dec>(blob + up_off + (size_t) r * gu_row, blob + up_off + (size_t) (r + 1) * gu_row, nb, y, u0, u1);
+            for (int t = 0; t < NT; ++t) {
+                ff[t][r] = (g0[t] / (1.f + std::exp(-g0[t]))) * u0[t];
+                ff[t][r + 1] = (g1[t] / (1.f + std::exp(-g1[t]))) * u1[t];
+            }
+        }
+    }
     float g[NT], u[NT];
-    for (int r = r0; r < r1; ++r) {
+    for (; r < r1; ++r) {
         row_dot<TY, NT, Singleton, Dec>(blob + (size_t) r * gu_row, nb, y, g);
         row_dot<TY, NT, Singleton, Dec>(blob + up_off + (size_t) r * gu_row, nb, y, u);
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
@@ -489,7 +583,7 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
     int r = r0;
-    if constexpr (NT <= 2) {
+    if constexpr (NT <= 3) {
         float res0[NT], res1[NT];
         for (; r + 1 < r1; r += 2) {
             row_dot_x2<TY, NT>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes, nb, y, res0, res1);

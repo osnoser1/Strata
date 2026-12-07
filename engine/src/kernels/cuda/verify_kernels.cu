@@ -510,8 +510,9 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
                                                                       float* __restrict__ y, int h_k, int h_v, int T,
                                                                       const int32_t* __restrict__ n_keep,
                                                                       int t_out_begin) {
-    __shared__ float sk[S], sq[S];
-    __shared__ float red[RG][GS_COLS];
+    __shared__ float sk[2][S], sq[2][S];
+    __shared__ float red_kv[RG][GS_COLS];
+    __shared__ float red_o[RG][GS_COLS];
     const int head = blockIdx.x;
     const int c0 = blockIdx.y * GS_COLS;
     const int lc = threadIdx.x;                 // local column
@@ -525,34 +526,49 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
+    if (n_keep == nullptr) {
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+        for (int r = 0; r < RPG; ++r) s[r] = __ldg(base + r * row_stride);
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    }
+    if (n > 0 && tid < S) {
+        sk[0][tid] = hbuf[qk + qh * S + tid];
+        sq[0][tid] = hbuf[qh * S + tid];
+    }
+    __syncthreads();
     for (int t = 0; t < n; ++t) {
+        const int cur = t & 1;
         const float* ht = hbuf + (size_t) t * C;
-        __syncthreads();
-        if (tid < S) { sk[tid] = ht[qk + qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
-        __syncthreads();
         const float g = __expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
-        red[rg][lc] = kv;
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
+        red_kv[rg][lc] = kv;
         __syncthreads();
-        const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
+        const float kv_col = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[rg * RPG + r], o);
+            s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur][rg * RPG + r], o);
         }
-        if (!OUT) continue;
-        __syncthreads();
-        red[rg][lc] = o;
-        __syncthreads();
-        if (rg == 0 && t >= t_out_begin)
-            y[(size_t) t * value_dim + head * S + col] =
-                (red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc]) * rsqrtf((float) S);
+        if (t + 1 < n && tid < S) {
+            const float* hnext = hbuf + (size_t) (t + 1) * C;
+            sk[cur ^ 1][tid] = hnext[qk + qh * S + tid];
+            sq[cur ^ 1][tid] = hnext[qh * S + tid];
+        }
+        if constexpr (OUT) {
+            red_o[rg][lc] = o;
+            __syncthreads();
+            if (rg == 0 && t >= t_out_begin)
+                y[(size_t) t * value_dim + head * S + col] =
+                    (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * rsqrtf((float) S);
+        } else if (t + 1 < n) {
+            __syncthreads();
+        }
     }
     if (n_keep != nullptr && n > 0) {
 #pragma unroll
