@@ -244,13 +244,15 @@ __host__ __device__ constexpr int sw_slot_bytes(int t, bool gu) { return sw_gu25
 // 16-byte chunks of a row's slot: the aligned window is at most slot + 14 bytes; Q6_K: ql 64 B (5) + qh 32 B (3) + scales and d, at most 18 B (2);
 // Q5_K (down only): qs 64 B (5) + qh 32 B (3) + d, dmin and the 12 scale bytes 16 B (2)
 __host__ __device__ constexpr int sw_chunks(int t, bool gu) { return (t == T_Q6_K || t == T_Q5_K) ? 10 : (sw_slot_bytes(t, gu) + 14 + 15) / 16; }
+// Pad even chunk counts to odd (e.g. IQ3_S 8->9 = 144 B, IQ2_S/XS 6->7 = 112 B) to avoid 16-way/4-way smem bank conflicts across ur = 0..15.
+__host__ __device__ constexpr int sw_row_chunks(int t, bool gu) { return sw_chunks(t, gu) | 1; }
 constexpr int WLDH = 144;               // F16: bytes per decoded weight row of a stage: 64 halves + 16 (ldmatrix rows apart)
 // shared memory of an instance.  `astages` is the device's depth (host_astages()); a staged instance takes kSwAst instead and adds its ring, sized for ITS side
 // (gu) only: a failed shared-memory set-up makes dev_info() drop every fused kernel
 __host__ __device__ constexpr size_t smem_bytes(int t, int ww, int astages, int nt, bool f16, bool gu) {
     const bool sw = sw_inst(t, gu, ww, nt, f16) && astages == ASTAGES;
     return (size_t) 2 * weight_rows(ww) * (f16 ? WLDH : WLD + 16) + (size_t) (sw ? kSwAst : astages) * tile_rows(ww, nt) * AB +
-           (size_t) tile_rows(ww, nt) * 4 + grid_bytes(t) + (sw ? (size_t) 2 * weight_rows(ww) * 16 * sw_chunks(t, gu) : 0);
+           (size_t) tile_rows(ww, nt) * 4 + grid_bytes(t) + (sw ? (size_t) 2 * weight_rows(ww) * 16 * sw_row_chunks(t, gu) : 0);
 }
 
 // moe_fused.cu's grouping tables (the same layout: fused::group writes them)
@@ -467,15 +469,19 @@ __device__ __forceinline__ float ue4m3_half(uint32_t x) {
 }
 // llama.cpp's sign unpacking: 7 bits of signs, the 8th their parity (bit 7 of v may be anything)
 __device__ __forceinline__ uint32_t unpack_ksigns(uint32_t v) {
-    v &= 0xFF;
-    const uint32_t p = __popc(v) & 1;
-    return (v ^ p << 7) * 0x01010101u;
+    v &= 0x7Fu;
+    return v | ((__popc(v) & 1u) << 7);
 }
-// 8 bytes of a codebook entry with the sign byte `s` (broadcast) applied: bits 0-3 to .x, 4-7 to .y
+// 8 bytes of a codebook entry with the sign byte `s` (low 8 bits) applied: bits 0-3 to .x, 4-7 to .y.
+// SWAR two's complement: all IQ2/IQ3 grid entries are strictly nonzero (1..62), so (g ^ m) + b has no cross-byte carry
+// and is 100% bit-exact to __vcmpne4/__vsub4 without emulated SASS ops.
 __device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, uint32_t& qx, uint32_t& qy) {
-    const uint32_t m0 = __vcmpne4(s & 0x08040201u, 0), m1 = __vcmpne4(s & 0x80402010u, 0);
-    qx = __vsub4(gx ^ m0, m0);
-    qy = __vsub4(gy ^ m1, m1);
+    const uint32_t b0 = ((s & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m0 = (b0 << 8) - b0;
+    const uint32_t b1 = (((s >> 4) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m1 = (b1 << 8) - b1;
+    qx = (gx ^ m0) + b0;
+    qy = (gy ^ m1) + b1;
 }
 #if defined(__HIPCC__)
 // gfx11 (Aurora): the signs from a shared-memory table instead of the compare / subtract emulation.  An entry (one per
@@ -836,7 +842,7 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
 #if defined(__HIPCC__)
             signed8t(e.x, e.y, sgn[(w[1] >> (8 * l)) & 255], q[2 * l], q[2 * l + 1]);
 #else
-            signed8(e.x, e.y, ((w[1] >> (8 * l)) & 255) * 0x01010101u, q[2 * l], q[2 * l + 1]);
+            signed8(e.x, e.y, (w[1] >> (8 * l)) & 255, q[2 * l], q[2 * l + 1]);
 #endif
         }
         const float d = half_at(w[2]);
@@ -866,7 +872,7 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
                      sgn[(w[2] >> (8 * l)) & 255], q[2 * l], q[2 * l + 1]);
 #else
             signed8(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
-                    ((w[2] >> (8 * l)) & 255) * 0x01010101u, q[2 * l], q[2 * l + 1]);
+                    (w[2] >> (8 * l)) & 255, q[2 * l], q[2 * l + 1]);
 #endif
         }
         s0 = s1 = half_at(w[3]) * (float) (1 + 2 * (w[3] >> 24));
@@ -1009,7 +1015,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
     constexpr bool K16 = per16(WT);
     // weight staging (see sw_on): this instance's slots, its activation depth, and a ring at the end of shared memory
     constexpr int AST = SWT ? kSwAst : ASTAGES_DEV;
-    constexpr int SW_SPB = sw_spb(WT, GU), SW_SB = sw_slot_bytes(WT, GU), SW_NCH = sw_chunks(WT, GU), SW_ROW = 16 * SW_NCH;
+    constexpr int SW_SPB = sw_spb(WT, GU), SW_SB = sw_slot_bytes(WT, GU), SW_NCH = sw_chunks(WT, GU), SW_ROW = 16 * sw_row_chunks(WT, GU);
     static_assert(!SWT || (NS % SW_SPB == 0 && SW_SPB >= AST - 1), "staging: whole slots a row, and deep enough for the ring (a slot is read until two stages after the next copy is issued)");
     static_assert(!SWT || smem_bytes(WT, WW, ASTAGES, NT, F16, GU) <= kSmemOptIn, "staging: the ring does not fit the shared memory a block can get");
     extern __shared__ __align__(16) uint8_t smem[];

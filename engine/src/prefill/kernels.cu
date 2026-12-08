@@ -1483,7 +1483,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         const int b = (int) (k & 1);
         const GtcScratch sc = ov && b ? sc2 : sc0;
         if (ov && k >= 2) cudaStreamWaitEvent(s, ov->scan[b], 0);   // the scan two back has read this set
-        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, np == 3);
         if (ov) {
             cudaEventRecord(ov->prep[b], s);
             cudaStreamWaitEvent(ov->hs, ov->prep[b], 0);
@@ -2906,9 +2906,15 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               const float* __restrict__ w, float* __restrict__ mixed,
                                                               uint16_t* __restrict__ mixed16,
                                                               uint16_t* __restrict__ mixed_h,
+                                                              uint8_t* __restrict__ xa,
                                                               int64_t T, int swz, bool pf) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) uint16_t sA[2][UC_BM][UC_LD];
+    __shared__ __align__(16) union {
+        uint16_t sA[2][UC_BM][UC_LD];
+        float s_sm[UC_BM][UC_BD + 1];   // 128 * 33 * 4 = 16,896 B <= sizeof(sA) = 20,480 B (reused after MMA loop)
+    } smem_u;
+    auto& sA = smem_u.sA;
+    auto& s_sm = smem_u.s_sm;
     __shared__ __align__(16) uint16_t sB[2][HC * UC_BD][UC_LD];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
     // blocks column-tile fastest: the blocks in flight share a token tile (its lo16 rows stay in L2, the epilogue's R
@@ -3003,14 +3009,45 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 }
                 sm[0] /= (float) HC;
                 sm[1] /= (float) HC;
-                *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
+                if (mixed) *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
                 if (mixed16)
                     *reinterpret_cast<uint32_t*>(mixed16 + t * N + d) =
                         (uint32_t) act16(sm[0]) | ((uint32_t) act16(sm[1]) << 16);
                 if (mixed_h)
                     *reinterpret_cast<uint32_t*>(mixed_h + t * N + d) = (uint32_t) hf(sm[0]) | ((uint32_t) hf(sm[1]) << 16);
+                if (xa) {
+                    const int tr = (int) (t - t0);
+                    const int dc = d - d0;
+                    s_sm[tr][dc] = sm[0];
+                    s_sm[tr][dc + 1] = sm[1];
+                }
             }
         }
+    if (xa) {
+        __syncthreads();
+        const int sub = ct & 1;
+        const int64_t blk64 = ct >> 1;
+        const int64_t nblk_row = N / 64;
+        for (int r = warp; r < UC_BM; r += 8) {
+            const int64_t t = t0 + r;
+            if (t >= T) break;
+            const float raw = s_sm[r][lane];
+            const float v = isfinite(raw) ? raw : 0.0f;
+            float am = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            const int code = (am > 0.0f && isfinite(am)) ? max(-127, min(127, __float2int_rn(v * (127.0f / am)))) : 0;
+            uint8_t* out = xa + (t * nblk_row + blk64) * 80;
+            out[sub * 32 + lane] = (uint8_t) (int8_t) code;
+            int sum = code;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            if (lane == 0) {
+                *(float*) (out + 64 + 4 * sub) = isfinite(am) ? am / 127.0f : 0.0f;
+                *(float*) (out + 72 + 4 * sub) = (float) sum;
+            }
+        }
+    }
 #endif
 }
 #endif
@@ -3102,8 +3139,9 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
     check("gr_mix_r");
 }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, uint8_t* xa) {
 #if defined(__HIPCC__)
+    if (xa != nullptr || mixed == nullptr) return false;
     // per card (#4431): a gfx11 + gfx12 layer split asks this from both; a process-wide answer made by the first card launched the gfx11 kernel on the other
     static strata::core::PerDeviceFlag<> gfx11_dev;
     int dev = 0;
@@ -3156,7 +3194,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     }();
     const bool pf = pf_env >= 0 ? pf_env == 1 : !uc_measured;
     gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, swz, pf);
+        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, xa, T, swz, pf);
     check("gr_upmix");
     return true;
 #endif

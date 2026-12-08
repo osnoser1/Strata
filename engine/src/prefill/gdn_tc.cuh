@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
                                                           const float* __restrict__ beta, uint16_t* __restrict__ ti,
                                                           float* __restrict__ te, float4* __restrict__ sc,
                                                           uint16_t* __restrict__ kq, uint16_t* __restrict__ pi, int64_t t0,
-                                                          int64_t T) {
+                                                          int64_t T, bool write_qp_lo = true) {
     extern __shared__ __align__(16) float gsm[];
     uint16_t* im = reinterpret_cast<uint16_t*>(gsm);   // [4][GCH][GTC_KP]  k hi, k lo, q hi, q lo (x 2^8)
     float* skk = gsm + 4 * GCH * GTC_KP / 2;           // [GCH][GTP]  k_t.k_i
@@ -336,7 +336,15 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
             gtc_split_store4(im + o, im + GCH * GTC_KP + o, kv[m], 256.0f);
             gtc_split_store4(im + 2 * GCH * GTC_KP + o, im + 3 * GCH * GTC_KP + o, qv[m], 256.0f);
             gtc_split_store4(img + t * S + r, img + GCH * S + t * S + r, kv[m], 256.0f);
-            gtc_split_store4(img + 2 * GCH * S + t * S + r, img + 3 * GCH * S + t * S + r, qv[m], 256.0f);
+            if (write_qp_lo) {
+                gtc_split_store4(img + 2 * GCH * S + t * S + r, img + 3 * GCH * S + t * S + r, qv[m], 256.0f);
+            } else {
+                uint16_t* qh_out = img + 2 * GCH * S + t * S + r;
+                const __half2 h0 = __floats2half2_rn(qv[m].x * 256.0f, qv[m].y * 256.0f);
+                const __half2 h1 = __floats2half2_rn(qv[m].z * 256.0f, qv[m].w * 256.0f);
+                *reinterpret_cast<uint2*>(qh_out) = make_uint2(*reinterpret_cast<const unsigned*>(&h0),
+                                                               *reinterpret_cast<const unsigned*>(&h1));
+            }
         }
     }
     __syncthreads();
@@ -383,7 +391,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
             const float p = (i <= t ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f) * 256.0f;
             const __half hi = __float2half_rn(p);
             Ph[t * GCH + i] = __half_as_ushort(hi);
-            Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
+            if (write_qp_lo) Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
         }
         const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
         sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
@@ -484,8 +492,9 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         const int bv = SPLIT ? 0 : b;
         if (parts & 1) {
             const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
+            constexpr int N_KQ_IM = (NP == 3) ? 4 : 3;
 #pragma unroll
-            for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
+            for (int m = 0; m < N_KQ_IM * GCH * S / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
                 uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + (b * GCH + t) * GTC_KP + r;
                 gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
@@ -507,7 +516,11 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                 const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;
                 const int dst = (bv * GCH + t) * GTC_PP + i;
                 gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
-                gdn_cp16(reinterpret_cast<float*>((im ? pl : ph) + dst), reinterpret_cast<const float*>(pig + src));
+                if constexpr (NP == 3) {
+                    gdn_cp16(reinterpret_cast<float*>((im ? pl : ph) + dst), reinterpret_cast<const float*>(pig + src));
+                } else if (im == 0) {
+                    gdn_cp16(reinterpret_cast<float*>(ph + dst), reinterpret_cast<const float*>(pig + src));
+                }
             }
         }
         gdn_cp_commit();
