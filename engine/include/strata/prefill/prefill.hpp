@@ -102,6 +102,12 @@ public:
     /// R14 (STRATA_PARTIAL_LOAN): false while the request lent only the slots the layout takes, so the layer-major
     /// buffers must not be carved from the region's unused tail (those slots still serve their experts).
     void set_borrow_tail_use(bool on);
+    /// R14b: at most `bytes` of the region's unused tail may hold the layer-major buffers (the slots lent past the
+    /// layout's end); UINT64_MAX: the whole tail.  A super-chunk larger than that is allocated on its own.
+    void set_borrow_tail_limit(uint64_t bytes);
+    /// R14b: the device bytes lm_prepare would carve for a read of `n` tokens with the rows in VRAM (an upper bound
+    /// with slack; 0 when the walk would not run for it).
+    uint64_t lm_tail_need(int64_t n) const;
     /// True when a layout for `chunk` is the fused one, whose MoE buffers carry a tail (see relayout).
     static bool tail_matters(int64_t chunk, bool src);
 

@@ -1623,6 +1623,7 @@ struct Prefill::Impl {
     uint8_t* borrow_base = nullptr;
     uint64_t borrow_cap = 0;
     bool borrow_tail_use = true;
+    uint64_t borrow_tail_limit = UINT64_MAX;
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
@@ -3162,6 +3163,7 @@ int64_t Prefill::layout_tail() const { return impl_->tail_req; }
 uint64_t Prefill::borrow_used_bytes() const { return impl_ ? impl_->borrow_cap : 0; }
 
 void Prefill::set_borrow_tail_use(bool on) { if (impl_) impl_->borrow_tail_use = on; }
+void Prefill::set_borrow_tail_limit(uint64_t bytes) { if (impl_) impl_->borrow_tail_limit = bytes; }
 
 int64_t Prefill::tail_room() const {
     const Impl& m = *impl_;
@@ -8797,6 +8799,29 @@ void Prefill::lm_release() {
     m.lm.S = 0;
 }
 
+uint64_t Prefill::lm_tail_need(int64_t n) const {
+    const Impl& m = *impl_;
+    if (m.g == nullptr || m.T <= 0) return 0;
+    const core::ModelGeometry& g = *m.g;
+    const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);
+    if (n < min_s) return 0;
+    const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() : (lm_by_default_ ? kLmDefaultOnTokens : kLmDefaultTokens);
+    int64_t S = std::max<int64_t>(min_s, want / m.T * m.T);
+    S = std::min<int64_t>(S, (n + m.T - 1) / m.T * m.T);
+    const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
+    bool fz = false, all_fz = g.n_layers > 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (lm_fused_layer(l, m.group_cap > 0)) fz = true;
+        else all_fz = false;
+    }
+    // (lm_prepare's NVFP4 exception only clears all_fz, which makes the need larger: count it as not all fused when
+    // any layer is not, and add the FP16 rows' bytes whenever all_fz could be cleared)
+    const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (uint64_t) D * 4;
+    const uint64_t b = (uint64_t) S * per + (uint64_t) lm_table_ints(S * K, G) * 4 + 4096 +
+                       (fz ? (uint64_t) fused::act_bytes(S, N) + 256 : 0);
+    return ((b + (1u << 20)) + 255) & ~(uint64_t) 255;   // + 1 MiB: the carve's per-buffer alignment
+}
+
 int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     Impl& m = *impl_;
     if (m.g == nullptr) { why = "not initialized"; return 0; }
@@ -8903,7 +8928,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     const int64_t room_free = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
-    const int64_t room = std::max<int64_t>(room_free, m.borrow_tail_use ? (int64_t) m.borrow_tail_bytes : 0);
+    const uint64_t tail_avail = m.borrow_tail_use ? std::min<uint64_t>(m.borrow_tail_bytes, m.borrow_tail_limit) : 0;
+    const int64_t room = std::max<int64_t>(room_free, (int64_t) tail_avail);
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
         int64_t s = S;
@@ -8956,7 +8982,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     const uint64_t bytes = dev_bytes(s_use, r_dev);
     void* d = nullptr;
-    if (m.borrow_tail_use && m.borrow_tail != nullptr && bytes <= m.borrow_tail_bytes) {
+    if (m.borrow_tail_use && m.borrow_tail != nullptr && bytes <= tail_avail) {
         d = m.borrow_tail;
         lb.borrowed = true;
     } else {
