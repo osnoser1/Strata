@@ -267,6 +267,12 @@ macro(strata_cuda_prompt_tests)
       # int8 model and MMQ's K-quant library (STRATA_MMQ_KQ=1) at every shape (--edge; 77 below sm_80)
       add_test(NAME prefill_fused_iq_test_q6k COMMAND prefill_fused_iq_test "--only=Q6_K + Q8_0" --edge --no-timing)
       set_tests_properties(prefill_fused_iq_test_q6k PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_Q6K=1;STRATA_MMQ_KQ=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
+      # the opt-in STRATA_PF_FUSED_IQ1M=1: GSQ-RCO-IQ3_XXS's IQ1_M gate/up (with an IQ4_NL or a Q2_0 down) on the native kernels against the reference, and its staged
+      # 128-row instance against the unstaged one with host-mapped blobs, every output bit equal (77 below sm_80)
+      add_test(NAME prefill_fused_iq_test_iq1m COMMAND prefill_fused_iq_test "--only=IQ1_M" --edge --no-timing)
+      set_tests_properties(prefill_fused_iq_test_iq1m PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_IQ1M=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
+      add_test(NAME prefill_fused_iq_test_iq1mbits COMMAND prefill_fused_iq_test "--only=IQ1_M" --bits-staged)
+      set_tests_properties(prefill_fused_iq_test_iq1mbits PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_IQ1M=1;STRATA_PF_FUSED_TILE=128" SKIP_RETURN_CODE 77 TIMEOUT 600)
       # the opt-in STRATA_PF_FUSED_TQ=1 (phase 4): Gyro-S's TQK6 / TQK7 and Gyro-M's TQ2_T / TQ2_T layers on the native kernels, against a reference
       # from the format definition (fp16 codebook), the int8 model (the int8 codebook) and the overlay's trellis MMQ at every shape (--edge; 77 below sm_80)
       add_test(NAME prefill_fused_iq_test_tq COMMAND prefill_fused_iq_test "--only=+ T" --edge --no-timing)

@@ -197,6 +197,19 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
                    : tq_type(t) ? 0.003f : 0.0008f;
     std::uniform_real_distribution<float> sc(lo, 6.0f * lo);
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
+    if (t == GGML_TYPE_IQ1_M) {
+        for (size_t b = 0; b < nb; ++b) {
+            const uint16_t h = (uint16_t) ggml_fp32_to_fp16(sc(rng));
+            uint16_t sv[4];
+            std::memcpy(sv, m + b * bs + 48, 8);
+            sv[0] = (sv[0] & 0x0FFFu) | ((h & 0x000Fu) << 12);
+            sv[1] = (sv[1] & 0x0FFFu) | ((h & 0x00F0u) << 8);
+            sv[2] = (sv[2] & 0x0FFFu) | ((h & 0x0F00u) << 4);
+            sv[3] = (sv[3] & 0x0FFFu) | (h & 0xF000u);
+            std::memcpy(m + b * bs + 48, sv, 8);
+        }
+        return;
+    }
     if (t == GGML_TYPE_NVFP4) {   // four UE4M3 scale bytes then 32 bytes of codes: scales 0x28..0x58 (2^-2 .. 2^4 raw, finite, bit 7 clear), the codes as drawn
         std::uniform_int_distribution<int> ub(0x28, 0x58);
         for (size_t b = 0; b < nb; ++b)
@@ -1192,7 +1205,10 @@ int main(int argc, char** argv) {
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, "IQ down IQ3_XXS"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ down IQ3_S"},
             // NVFP4 (ModelOpt packs: gate/up and down NVFP4, the blob's tail = the per-expert scales); STRATA_PF_FUSED=1 as the test sets it; CUDA sm_80+; against the reference alone
-            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
+            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"},
+            // GSQ-RCO-IQ3_XXS's IQ1_M gate/up layer: STRATA_PF_FUSED_IQ1M=1 on CUDA sm_80+ (opt-in; the _iq1m entries)
+            {GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_NL, "IQ1_M / IQ4_NL"},
+            {GGML_TYPE_IQ1_M, GGML_TYPE_Q2_0, "IQ1_M / Q2_0"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
@@ -1241,7 +1257,7 @@ int main(int argc, char** argv) {
             if (only ? std::string(p.name).find(only) == std::string::npos : p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) continue;
             // the i-quant / Q8_0 and Q8_0 / Q8_0 pairs run only when --only names them (ctest prefill_fused_iq_test_q8d / _q8gu), so every
             // other entry runs what it ran
-            if (!only && (signed_iq_down(p.d) || (p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
+            if (!only && (signed_iq_down(p.d) || (p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p) || p.gu == GGML_TYPE_IQ1_M)) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4; IQ1_M: _iq1m)
             if (!fused::native_supported((int) p.gu, (int) p.d)) {
                 // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
                 // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
