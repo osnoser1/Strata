@@ -1208,7 +1208,8 @@ int main(int argc, char** argv) {
             {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"},
             // GSQ-RCO-IQ3_XXS's IQ1_M gate/up layer: STRATA_PF_FUSED_IQ1M=1 on CUDA sm_80+ (opt-in; the _iq1m entries)
             {GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_NL, "IQ1_M / IQ4_NL"},
-            {GGML_TYPE_IQ1_M, GGML_TYPE_Q2_0, "IQ1_M / Q2_0"}};
+            {GGML_TYPE_IQ1_M, GGML_TYPE_Q2_0, "IQ1_M / Q2_0"},
+            {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, "IQ1_M + IQ2_XXS down"}};   // (q4_lite only: _down_iq1m)
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;

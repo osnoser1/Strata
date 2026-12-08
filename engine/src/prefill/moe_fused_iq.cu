@@ -3459,7 +3459,7 @@ bool q8gu_cuda_requested() {
     return on;
 }
 // STRATA_PF_FUSED_IQ1M on CUDA: "1" sets the IQ1_M gate/up kernels up (dev_info) and lets native_supported take an IQ1_M gate/up (GSQ-RCO-IQ3_XXS's one IQ1_M layer) with
-// an IQ4_NL / Q2_0 down on any sm_80+ card where the fused kernels run (STRATA_PF_FUSED=1, or the small-card prompt path); anything else keeps those layers where they were (the
+// an IQ4_NL / Q2_0 down, or (q4_lite) the signed IQ down of that layer (IQ2_XXS), on any sm_80+ card where the fused kernels run (STRATA_PF_FUSED=1, or the small-card prompt path); anything else keeps those layers where they were (the
 // FP16 path).  The decode is exact, the products are the int8 class of the other formats: no KL gate has been run, so neither STRATA_PF_FUSED=1 nor a default moves them alone.
 bool iq1m_cuda_requested() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_IQ1M"); return v != nullptr && v[0] == '1'; }();
@@ -4240,7 +4240,7 @@ bool native_supported(int gu_type, int d_type) {
 #if !defined(__HIPCC__)
     if (iq_down_format(d_type)) {
         const DevInfo& d = dev_info();
-        return strata::prefill::fused_tile::default_gate_format(gu_type) && d_covered_on(d_type, d) &&
+        return (strata::prefill::fused_tile::default_gate_format(gu_type) || (gu_type == T_IQ1_M && env == 1)) && d_covered_on(d_type, d) &&   // (IQ1_M: gu_covered checked STRATA_PF_FUSED_IQ1M=1)
                (env == 1 || strata::prefill::fused_tile::takes_by_default({d.s120, d.s121, d.sms, d.s86}, false, false, false));
     }
     // CUDA, a K-quant gate/up: a Q4_K / Q5_K gate/up with a Q5_1 (or, with the Q8_0 down kernels set up, Q8_0) down takes the fused
@@ -4544,7 +4544,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     constexpr bool kqd_pair = false;
 #endif
     const bool gu_ok = gu_covered(g.gu_type) &&
-                       (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type));
+                       (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type) || g.gu_type == T_IQ1_M);
     if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing) {
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
