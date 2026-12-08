@@ -13060,6 +13060,7 @@ int main(int argc, char** argv) {
             int32_t first = -1;            // the first slot it may lend, for the chunk that was chosen
             int32_t first_now = -1;        // where its buffers are laid out now
             int64_t lent_chunk = 0;
+            bool partial = false;          // R14 STRATA_PARTIAL_LOAN: only the slots the layout takes are lent
             std::vector<std::pair<int32_t, int32_t>> lent;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
@@ -21850,8 +21851,18 @@ int main(int argc, char** argv) {
                 const int64_t floor_t = Prefill::stream_all_min_tokens();
                 const bool tail_ok = tail_loan_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
                                      !o.prefill_head_alias && o.batch <= 1;
+                // R14 STRATA_PARTIAL_LOAN=1 (--prefill-head-alias, one card): a read of at most one chunk lends only the
+                // slots its layout takes (Prefill::borrow_used_bytes from the region's start); the slots past it keep
+                // their experts, which the read uses as resident and which need no refill.  Longer reads lend the
+                // whole region as before (the layer-major walk carves its buffers from the region's tail).
+                static const bool partial_env = [] { const char* v = std::getenv("STRATA_PARTIAL_LOAN"); return v != nullptr && v[0] == '1'; }();
+                const bool want_partial = partial_env && o.prefill_head_alias && pf_parts.size() == 1 && stages.empty() &&
+                                          !multi_gpu && !peer.valid() && tokens <= o.prefill_chunk;
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
+                    if (!p.lent.empty() && p.partial && !want_partial) {
+                        if (!refill_one(p, e)) return false;   // a longer read after a partial loan: lend the whole region
+                    }
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
@@ -22035,10 +22046,28 @@ int main(int argc, char** argv) {
                                              std::chrono::duration<double, std::milli>(Clock::now() - t_rl).count());
                         }
                     }
+                    int32_t lend_end = (int32_t) p.cache->slots();
+                    p.partial = false;
+                    if (want_partial && first >= 0) {
+                        const uint64_t used = p.sp->borrow_used_bytes();
+                        const uint8_t* base = p.cache->device_slot(first);
+                        if (used > 0 && base != nullptr) {
+                            int32_t end = first;
+                            while (end < (int32_t) p.cache->slots() && p.cache->device_slot(end) < base + used) ++end;
+                            if (end < lend_end) {
+                                lend_end = end;
+                                p.partial = true;
+                            }
+                        }
+                    }
+                    p.sp->set_borrow_tail_use(!p.partial);
+                    if (trace && p.partial)
+                        std::fprintf(stderr, "strata trace: partial loan: slots [%d, %d) of %d (%.0f MiB of the layout)\n", (int) first,
+                                     (int) lend_end, (int) p.cache->slots(), (double) p.sp->borrow_used_bytes() / 1048576.0);
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
-                            if (host_res[i] >= first) {
+                            if (host_res[i] >= first && host_res[i] < lend_end) {
                                 p.lent.emplace_back((int32_t) i, host_res[i]);
                                 host_res[i] = strata::core::kNotResident;
                                 any = true;

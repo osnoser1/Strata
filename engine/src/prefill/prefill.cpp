@@ -1620,6 +1620,9 @@ struct Prefill::Impl {
     bool borrowed = false, borrow_spill = false;
     uint8_t* borrow_tail = nullptr;
     uint64_t borrow_tail_bytes = 0;
+    uint8_t* borrow_base = nullptr;
+    uint64_t borrow_cap = 0;
+    bool borrow_tail_use = true;
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
@@ -2895,6 +2898,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    m.borrow_base = o.base;
+    m.borrow_cap = o.base != nullptr ? (o.spilled ? o.cap : std::min<uint64_t>(o.cap, (o.used + 255) & ~(uint64_t) 255)) : 0;
     if (o.base != nullptr && !o.spilled && o.used < o.cap) {
         const size_t aligned = (o.used + 255) & ~(size_t) 255;
         m.borrow_tail = aligned < o.cap ? o.base + aligned : nullptr;
@@ -3139,6 +3144,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    m.borrow_base = o.base;
+    m.borrow_cap = o.base != nullptr ? (o.spilled ? o.cap : std::min<uint64_t>(o.cap, (o.used + 255) & ~(uint64_t) 255)) : 0;
     if (o.base != nullptr && !o.spilled && o.used < o.cap) {
         const size_t aligned = (o.used + 255) & ~(size_t) 255;
         m.borrow_tail = aligned < o.cap ? o.base + aligned : nullptr;
@@ -3152,6 +3159,10 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 
 int64_t Prefill::chunk() const { return impl_->T; }
 int64_t Prefill::layout_tail() const { return impl_->tail_req; }
+uint64_t Prefill::borrow_used_bytes() const { return impl_ ? impl_->borrow_cap : 0; }
+
+void Prefill::set_borrow_tail_use(bool on) { if (impl_) impl_->borrow_tail_use = on; }
+
 int64_t Prefill::tail_room() const {
     const Impl& m = *impl_;
     if (!m.fused_bufs) return std::numeric_limits<int64_t>::max();   // MMQ-sized buffers: any chunk the layout has
@@ -8892,7 +8903,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     const int64_t room_free = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
-    const int64_t room = std::max<int64_t>(room_free, (int64_t) m.borrow_tail_bytes);
+    const int64_t room = std::max<int64_t>(room_free, m.borrow_tail_use ? (int64_t) m.borrow_tail_bytes : 0);
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
         int64_t s = S;
@@ -8945,7 +8956,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     const uint64_t bytes = dev_bytes(s_use, r_dev);
     void* d = nullptr;
-    if (m.borrow_tail != nullptr && bytes <= m.borrow_tail_bytes) {
+    if (m.borrow_tail_use && m.borrow_tail != nullptr && bytes <= m.borrow_tail_bytes) {
         d = m.borrow_tail;
         lb.borrowed = true;
     } else {
