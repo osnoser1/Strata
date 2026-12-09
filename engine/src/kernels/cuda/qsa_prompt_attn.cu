@@ -1174,6 +1174,15 @@ __device__ __forceinline__ uint32_t pack4(int a, int b, int c, int d) {
 __device__ __forceinline__ float join3(int h, int l, int m) {   // the parts' exact int32 sums -> h + (l*256 + m)/65536
     return (float) h + (float) ((l << 8) + m) * (1.0f / 65536.0f);
 }
+// 2-part 16-bit split (|x| <= 127): X = rint(x * 256) = h * 256 + l, both signed bytes (h in -127..127, l in -128..127)
+__device__ __forceinline__ void split2(float x, int& h, int& l) {
+    const int X = __float2int_rn(x * 256.0f);
+    h = (X + 128) >> 8;
+    l = X - (h << 8);
+}
+__device__ __forceinline__ float join2(int h, int l) {
+    return (float) h + (float) l * (1.0f / 256.0f);
+}
 // four words of four bytes each (word i = cell i) -> four words of the same byte position across the cells
 __device__ __forceinline__ void tr4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t* o) {
     const uint32_t t0 = __byte_perm(w0, w1, 0x5140), t1 = __byte_perm(w0, w1, 0x7362);
@@ -1199,7 +1208,7 @@ struct Smem3 {
     float mrow[16];
 };
 
-template <bool GATED = false>
+template <bool GATED = false, bool TWO_PART = false>
 __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
@@ -1209,6 +1218,7 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
                                                                       uint16_t* __restrict__ gate_o16 = nullptr,
                                                                       int gate_ld = 0) {
     constexpr int RH = (G <= 8) ? 1 : 2;
+    constexpr int NP = TWO_PART ? 2 : 3;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3& S = *reinterpret_cast<Smem3*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
@@ -1223,8 +1233,8 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
     if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
 
     // q: rows gid (/ gid + 8 when G > 8), this warp's 64 dims as the A fragments of two k-steps of 32,
-    // three 8-bit parts with a scale per (row, 64-dim group)
-    uint32_t qa[3][2][2 * RH];
+    // NP 8-bit parts with a scale per (row, 64-dim group)
+    uint32_t qa[NP][2][2 * RH];
     float qinv[RH];
     {
         float x[RH][2][2][4];   // [row half][k-step][k half][4 dims]
@@ -1259,10 +1269,13 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
                 const int kh = (RH == 1) ? r : (r >> 1);
                 int hh[4], ll[4], mm[4];
 #pragma unroll
-                for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
+                for (int e = 0; e < 4; ++e) {
+                    if constexpr (TWO_PART) split2(x[rh][ks][kh][e] * up[rh], hh[e], ll[e]);
+                    else split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
+                }
                 qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
                 qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                if constexpr (!TWO_PART) qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
             }
     }
 
@@ -1323,21 +1336,21 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
                 if constexpr (RH == 1) {
                     imma8832(ch, qa[0][ks], b);
                     imma8832(cl, qa[1][ks], b);
-                    imma8832_us(cm, qa[2][ks], b);
+                    if constexpr (!TWO_PART) imma8832_us(cm, qa[2][ks], b);
                 } else {
                     imma16832(ch, qa[0][ks], b);
                     imma16832(cl, qa[1][ks], b);
-                    imma16832_us(cm, qa[2][ks], b);
+                    if constexpr (!TWO_PART) imma16832_us(cm, qa[2][ks], b);
                 }
             }
             const int c = nt * 8 + 2 * tig;
             const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
-            S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
-            S.part[warp][gid][c + 1] = join3(ch[1], cl[1], cm[1]) * qinv[0] * s1;
+            S.part[warp][gid][c] = (TWO_PART ? join2(ch[0], cl[0]) : join3(ch[0], cl[0], cm[0])) * qinv[0] * s0;
+            S.part[warp][gid][c + 1] = (TWO_PART ? join2(ch[1], cl[1]) : join3(ch[1], cl[1], cm[1])) * qinv[0] * s1;
             if constexpr (RH == 2) {
                 if (gid + 8 < G) {
-                    S.part[warp][gid + 8][c] = join3(ch[2], cl[2], cm[2]) * qinv[1] * s0;
-                    S.part[warp][gid + 8][c + 1] = join3(ch[3], cl[3], cm[3]) * qinv[1] * s1;
+                    S.part[warp][gid + 8][c] = (TWO_PART ? join2(ch[2], cl[2]) : join3(ch[2], cl[2], cm[2])) * qinv[1] * s0;
+                    S.part[warp][gid + 8][c + 1] = (TWO_PART ? join2(ch[3], cl[3]) : join3(ch[3], cl[3], cm[3])) * qinv[1] * s1;
                 }
             }
         }
@@ -1382,7 +1395,7 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
         __syncwarp();
         // p.v over this warp's 64 dims
         {
-            uint32_t pa[3][2 * RH];
+            uint32_t pa[NP][2 * RH];
             float pinv[RH];
             {
                 float a[2 * RH][4], mx[RH];
@@ -1412,10 +1425,13 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
                     const int rh = (RH == 1) ? 0 : (r & 1);
                     int hh[4], ll[4], mm[4];
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) split3(a[r][e] * up[rh], hh[e], ll[e], mm[e]);
+                    for (int e = 0; e < 4; ++e) {
+                        if constexpr (TWO_PART) split2(a[r][e] * up[rh], hh[e], ll[e]);
+                        else split3(a[r][e] * up[rh], hh[e], ll[e], mm[e]);
+                    }
                     pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
                     pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                    pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    if constexpr (!TWO_PART) pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
                 }
             }
             uint32_t bv[2][8];   // [k half][dim j]
@@ -1446,17 +1462,17 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
                 if constexpr (RH == 1) {
                     imma8832(ch, pa[0], b);
                     imma8832(cl, pa[1], b);
-                    imma8832_us(cm, pa[2], b);
+                    if constexpr (!TWO_PART) imma8832_us(cm, pa[2], b);
                 } else {
                     imma16832(ch, pa[0], b);
                     imma16832(cl, pa[1], b);
-                    imma16832_us(cm, pa[2], b);
+                    if constexpr (!TWO_PART) imma16832_us(cm, pa[2], b);
                 }
-                acc[j][0] = fmaf(acc[j][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
-                acc[j][1] = fmaf(acc[j][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
+                acc[j][0] = fmaf(acc[j][0], a0, (TWO_PART ? join2(ch[0], cl[0]) : join3(ch[0], cl[0], cm[0])) * pinv[0]);
+                acc[j][1] = fmaf(acc[j][1], a0, (TWO_PART ? join2(ch[1], cl[1]) : join3(ch[1], cl[1], cm[1])) * pinv[0]);
                 if constexpr (RH == 2) {
-                    acc[j][2] = fmaf(acc[j][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
-                    acc[j][3] = fmaf(acc[j][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                    acc[j][2] = fmaf(acc[j][2], a1, (TWO_PART ? join2(ch[2], cl[2]) : join3(ch[2], cl[2], cm[2])) * pinv[1]);
+                    acc[j][3] = fmaf(acc[j][3], a1, (TWO_PART ? join2(ch[3], cl[3]) : join3(ch[3], cl[3], cm[3])) * pinv[1]);
                 }
             }
         }
@@ -1513,8 +1529,8 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
     }
 }
 
-template <bool GATED = false>
-bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+template <bool GATED = false, bool TWO_PART = false>
+bool launch_i8v3_impl(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
                  const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
     static bool attr[64] = {};
@@ -1523,20 +1539,20 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const int bytes = (int) sizeof(Smem3);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED, TWO_PART>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
         }
         // the shared-memory side of the L1 split as large as it goes, so three blocks fit an SM
-        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED, TWO_PART>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         attr[dev] = true;
     }
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8v3_kernel<GATED><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8v3_kernel<GATED, TWO_PART><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, GATED ? nullptr : (attn + q0 * s.n_head * HD), (int) cap,
             GATED ? (gate_qf + (size_t) q0 * s.n_head * 2 * HD) : nullptr,
@@ -1548,6 +1564,18 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         std::exit(1);
     }
     return true;
+}
+
+template <bool GATED = false>
+bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
+                 const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
+    static const bool two_part = [] {
+        const char* v = std::getenv("STRATA_PA_I8_2PART");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (two_part) return launch_i8v3_impl<GATED, true>(q, pools, ids, steps, cap, s, attn, n_q, st, gate_qf, gate_o16, gate_ld);
+    return launch_i8v3_impl<GATED, false>(q, pools, ids, steps, cap, s, attn, n_q, st, gate_qf, gate_o16, gate_ld);
 }
 
 

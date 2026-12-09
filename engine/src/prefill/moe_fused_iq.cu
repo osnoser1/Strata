@@ -4251,8 +4251,12 @@ bool native_supported(int gu_type, int d_type) {
 #if !defined(__HIPCC__)
     if (iq_down_format(d_type)) {
         const DevInfo& d = dev_info();
+        static const bool iq_down_env = [] {
+            const char* v = std::getenv("STRATA_PF_FUSED_IQ_DOWN");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         return (strata::prefill::fused_tile::default_gate_format(gu_type) || (gu_type == T_IQ1_M && env == 1)) && d_covered_on(d_type, d) &&   // (IQ1_M: gu_covered checked STRATA_PF_FUSED_IQ1M=1)
-               (env == 1 || strata::prefill::fused_tile::takes_by_default({d.s120, d.s121, d.sms, d.s86}, false, false, false));
+               (env == 1 || iq_down_env || strata::prefill::fused_tile::takes_by_default({d.s120, d.s121, d.sms, d.s86}, false, false, false));
     }
     // CUDA, a K-quant gate/up: a Q4_K / Q5_K gate/up with a Q5_1 (or, with the Q8_0 down kernels set up, Q8_0) down takes the fused
     // kernels on any sm_80+ card whose K-quant kernels were set up: by default on the cards of fused_tile::kq_takes (dev_info), with
