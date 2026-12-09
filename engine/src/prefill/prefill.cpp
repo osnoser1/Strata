@@ -10615,12 +10615,38 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
-                        for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
-                            const int64_t nb = std::min(m.sel_batch, T - q0);
+                        const bool sel_f16_5 = strata::kernels::qsa_select_f16_enabled();
+                        const int64_t sel_step = sel_f16_5 ? (m.sel_batch * 2) : m.sel_batch;
+                        uint16_t* pooled16_ptr = nullptr;
+                        int64_t pooled16_conv = 0;
+                        if (sel_f16_5 && m.gemm.scratch() != nullptr) {
+                            const int64_t max_act = std::min<int64_t>(
+                                m.max_blocks,
+                                (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
+                                                                 strata::kernels::kStepNBid)] + 1);
+                            const int64_t need16 = max_act * s.idx_dim;
+                            if (need16 > 0 && lw_off + need16 + 128 <= m.gemm.scratch_elems()) {
+                                const int64_t base16 = (m.gemm.scratch_elems() - need16) & ~127ll;
+                                if (base16 >= lw_off) {
+                                    pooled16_ptr = m.gemm.scratch() + base16;
+                                    pooled16_conv = max_act;
+                                }
+                            }
+                        }
+                        for (int64_t q0 = 0; q0 < T; q0 += sel_step) {
+                            const int64_t nb = std::min(sel_step, T - q0);
                             const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
                             static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                            if (sel_f16_5 && !old_sel &&
+                                strata::kernels::qsa_select_f16_run(
+                                    st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb, m.max_blocks, m.cap, s,
+                                    reinterpret_cast<uint16_t*>(m.sel_scores), m.sel_ids + q0 * m.cap, cs, active,
+                                    pooled16_ptr, pooled16_conv)) {
+                                pooled16_conv = 0;
+                                continue;
+                            }
                             if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                                  cs, active))

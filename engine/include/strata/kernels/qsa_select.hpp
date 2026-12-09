@@ -111,6 +111,14 @@ void qsa_block_scores_long(const float* pooled, const float* dead, const float* 
 /// path: pass null).
 int64_t qsa_topk_multi_scratch_ints(int64_t nq);
 
+/// STRATA_SELECT_F16=5 (CUDA sm_80+): fused FP16 sel_scores + 2-pass FP16 top-k + optional FP16 pooled key cache.
+/// Caller may pass a 2x wider query batch in the same FP32 sel_scores byte buffer (reinterpreted as uint16_t*).
+bool qsa_select_f16_enabled();
+bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                        int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s,
+                        uint16_t* scores_f16, int32_t* ids, void* stream, int64_t active_blocks,
+                        uint16_t* pooled_f16_buf = nullptr, int64_t pooled_f16_convert_blocks = 0);
+
 /// STRATA_SELECT_TWO_PASS=1 (the prompt path, CUDA sm_80+; the bound and the rule: qsa_two_pass.hpp).  A scores row
 /// that qsa_block_topk turns into exactly the ids of qsa_block_scores_tc's row: every block is scored once in
 /// single-pass TF32, the blocks whose error bound reaches the query's top-k cut-off are scored again with
