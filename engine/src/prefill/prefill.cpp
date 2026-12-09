@@ -10191,6 +10191,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 m.inj = lb.inj + t0 * HC;
                 float* const acc = lb.acc + t0 * N;
                 bool normed = false;
+                bool inj_ready = false;
+                float* inj_cur = m.inj;
                 if (l == 0) {
                     // ---- embeddings, broadcast to the four streams (run_impl's C-4 batched gather, else per token)
                     pt.mark(kPfStart, cs);
@@ -10244,7 +10246,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
                     const core::WeightRef* wnn = can_fuse_norm ? m.wt->find(core::LayerView(*m.wt, l).name("hc_attn_norm.weight")) : nullptr;
                     if (wnn && wnn->data) {
-                        gr_write_norm_rs(m.R, acc, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
+                        bool wrote = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (!m.xn16_lo && !pf_hcdown() && pf_fuse_inject_mode() > 0 && T >= 64 && m.inj_next != nullptr) {
+                            const core::WeightRef* win = m.wt->find(core::LayerView(*m.wt, l).name("hc_attn_inject.weight"));
+                            if (win && win->kind == core::WeightKind::Bf16InF32 && win->data && win->q8_scale == nullptr &&
+                                win->ne0 == D && win->ne1 == HC) {
+                                wrote = gr_write_norm_rs_inject(m.R, acc, m.inj, HC, (const float*) wnn->data,
+                                                                (const uint16_t*) win->data, EPS, m.grs, m.xn16, m.inj_next,
+                                                                T, cs, m.xn16_lo);
+                                if (wrote) { inj_cur = m.inj_next; inj_ready = true; }
+                            }
+                        }
+#endif
+                        if (!wrote) {
+                            gr_write_norm_rs(m.R, acc, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
+                        }
                         normed = true;
                     } else {
                         gr_write(m.R, acc, m.inj, HC, T, cs);
@@ -10408,7 +10425,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                            up_mixed, m.mixed_bf, m.mixed_h, T, cs, up_xa);
                     }
                     if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
-                    if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
+                    if (!inj_ready) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        inj_cur = (half == 0 && !m.xn16_lo && !pf_hcdown() && pf_fuse_inject_mode() > 0 && T >= 64 &&
+                                   m.inj_next != nullptr)
+                                      ? m.inj_next
+                                      : m.inj;
+#else
+                        inj_cur = m.inj;
+#endif
+                        if (!bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
+                    }
+                    inj_ready = false;
                     if (upmixed) {
                     } else if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
@@ -10634,8 +10662,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);
                         if (!lw_proj(wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), 6)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-                        m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
-                        if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
+                        bool sg_done = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (pf_sg_dot() && !m.mixed_bf_lo && !m.f16_io && wgi->data && wgi->ne0 == N && wgi->ne1 <= 1)
+                            sg_done = bf16_dot_rows(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, cs);
+#endif
+                        if (!sg_done) {
+                            m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
+                            if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
+                        }
                         moe_shared_init(m.shared, m.sg, acc, T, cs);
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
@@ -10646,11 +10681,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!wnn) return false;
                     }
                     if (wnn) {
-                        gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs,
-                                         m.xn16_lo);
+                        bool wrote = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (!m.xn16_lo && !pf_hcdown() && pf_fuse_inject_mode() > 0 && T >= 64 && inj_cur != m.inj) {
+                            const core::WeightRef* win = need(v, "hc_ffn_inject.weight", err);
+                            if (!win) return false;
+                            if (win->kind == core::WeightKind::Bf16InF32 && win->data && win->q8_scale == nullptr &&
+                                win->ne0 == D && win->ne1 == HC) {
+                                wrote = gr_write_norm_rs_inject(m.R, m.bo, inj_cur, HC, (const float*) wnn->data,
+                                                                (const uint16_t*) win->data, EPS, m.grs, m.xn16, m.inj,
+                                                                T, cs, m.xn16_lo);
+                                if (wrote) { inj_cur = m.inj; inj_ready = true; }
+                            }
+                        }
+#endif
+                        if (!wrote) {
+                            gr_write_norm_rs(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs,
+                                             m.xn16_lo);
+                        }
                         normed = true;
                     } else {
-                        gr_write(m.R, m.bo, m.inj, HC, T, cs);
+                        gr_write(m.R, m.bo, inj_cur, HC, T, cs);
                     }
                 }
                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done

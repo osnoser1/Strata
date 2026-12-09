@@ -1315,8 +1315,13 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
             native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
-        for (int c0 = 0; c0 < T * HC; c0 += 8) {
-            const int nc = (int) std::min<int64_t>(8, T * HC - c0);
+        static const bool mtp_fc_wide = [] {
+            const char* v = std::getenv("STRATA_MTP_FC_WIDE");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        const int fc_step = (mtp_fc_wide && (NH * HD) >= 2 * N) ? 16 : 8;
+        for (int c0 = 0; c0 < T * HC; c0 += fc_step) {
+            const int nc = (int) std::min<int64_t>(fc_step, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
             native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
@@ -2527,8 +2532,13 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             native_qsa_rms_norm_grouped(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
             native_qsa_rms_norm_weighted(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
-        for (int c0 = 0; c0 < T * HC; c0 += 8) {
-            const int nc = (int) std::min<int64_t>(8, T * HC - c0);
+        static const bool mtp_fc_wide = [] {
+            const char* v = std::getenv("STRATA_MTP_FC_WIDE");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        const int fc_step = (mtp_fc_wide && (NH * HD) >= 2 * N) ? 16 : 8;
+        for (int c0 = 0; c0 < T * HC; c0 += fc_step) {
+            const int nc = (int) std::min<int64_t>(fc_step, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
             native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
