@@ -3630,10 +3630,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // on both sh_stream and cs (eliminates 40 redundant native_quantize_q8_1 launches per verify step!).
             const bool sh_reuse_q8 =
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                q8_ffn && n >= 9 && strata::kernels::cpu::expert_layout().native &&
+                q8_ffn && strata::kernels::cpu::expert_layout().native &&
                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                 !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&
-                strata::kernels::shared_expert_w64_tc_enabled();
+                ((n >= 9 && strata::kernels::shared_expert_w64_tc_enabled()) ||
+                 ([] {
+                     static const bool on = [] {
+                         const char* v = std::getenv("STRATA_SH_REUSE_Q8");
+                         return v != nullptr && v[0] != '\0' && v[0] != '0';
+                     }();
+                     return on;
+                 }()));
 #else
                 false;
 #endif
@@ -5694,7 +5701,7 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_r
 // releases an earlier layer (or the other token group of a split window) whose uploads are still in flight.
 void Verifier::raise_flag_b_ordered(uint32_t want) {
     FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
-    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want);
+    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want, m_flagB_);
     if (e != cudaSuccess) {
         // The flag was not raised: the consumers must not be released to staging that is still being written.
         std::fprintf(stderr, "strata DMA: ordered flag B completion failed: %s\n", cudaGetErrorString(e));

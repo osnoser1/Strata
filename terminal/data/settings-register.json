@@ -11250,6 +11250,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_FLAGB_MEMOP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/flag_order.hpp",
+     "line": 48,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "942e79b7ec",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "942e79b7ec",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "core/verify",
+   "note": "Signal flagB on copy_ stream using cuStreamWriteValue32 with automatic fallback (CUDA, default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_FOLLOW",
    "backends": [
     "cuda-hip",
@@ -71693,6 +71726,39 @@
    "status": "default",
    "owner": "core",
    "note": "[auto] on unless set to 0 (src/core/verify.cpp:2184)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SH_REUSE_Q8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3639,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "942e79b7ec",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "942e79b7ec",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Opt-in tuning switch STRATA_SH_REUSE_Q8 (default off).",
    "retire_after": "",
    "retired_in": ""
   },
