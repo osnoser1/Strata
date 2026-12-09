@@ -68,12 +68,14 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int f16_pool = st.idx_pooled_f16 ? 64 : 0;
+    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8 + f16_pool, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim,
+                            st.idx_pooled_f16 ? sizeof(uint16_t) : sizeof(float)})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }

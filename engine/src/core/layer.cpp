@@ -807,7 +807,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
+    n += (uint64_t) p.pooled_rows * s.idx_dim * (strata::kernels::qsa_idx_pooled_f16() ? 2 : 4); // pooled
     n += 16;                                                                   // block_pos
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
@@ -905,8 +905,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
+    st.idx_pooled_f16 = strata::kernels::qsa_idx_pooled_f16();
     const uint64_t idx_pooled_begin = c.used;
-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    st.idx_pooled = st.idx_pooled_f16
+                        ? reinterpret_cast<float*>(c.take<uint16_t>((uint64_t) p.pooled_rows * s.idx_dim))
+                        : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
     st.idx_pooled_allocation = st.idx_pooled;
     st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
     st.idx_block_pos = c.take<int32_t>(1);
@@ -1026,7 +1029,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * (st.idx_pooled_f16 ? 2 : 4), cs);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
@@ -1285,7 +1288,10 @@ if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim))
 // token's counts: a grid or a shared-memory size that follows the sequence length is baked into a captured
 // graph, and the kernels guard for the surplus.    const
 int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
-    if (g_fast_select) {
+    if (st.idx_pooled_f16 &&
+        strata::kernels::qsa_select_f16_decode(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, cap, s,
+                                               reinterpret_cast<uint16_t*>(b.cell_scores), b.ids, stream)) {
+    } else if (g_fast_select) {
         // Plan v0.3 P7: block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
         qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
         qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);

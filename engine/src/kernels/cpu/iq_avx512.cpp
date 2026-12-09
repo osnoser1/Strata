@@ -279,13 +279,13 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     }
 }
 
-template <int TY, int NT>
+template <int TY, int NT, typename Dec = Fmt<TY>>
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
+        row_dot<TY, NT, false, Dec>(w + (size_t) r * row_bytes, n / QK_K, y, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
@@ -305,17 +305,21 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
     }
 }
 
-template <int TY>
+template <int TY, typename Dec = Fmt<TY>>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
     switch (nt) {
-        case 1: dot_rows<TY, 1>(w, row_bytes, n, act, out, r0, r1); break;
-        case 2: dot_rows<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
-        case 3: dot_rows<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
-        case 4: dot_rows<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
-            dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
+        case 1: dot_rows<TY, 1, Dec>(w, row_bytes, n, act, out, r0, r1); break;
+        case 2: dot_rows<TY, 2, Dec>(w, row_bytes, n, act, out, r0, r1); break;
+        case 3: dot_rows<TY, 3, Dec>(w, row_bytes, n, act, out, r0, r1); break;
+        case 4: dot_rows<TY, 4, Dec>(w, row_bytes, n, act, out, r0, r1); break;
+        case 5: dot_rows<TY, 5, Dec>(w, row_bytes, n, act, out, r0, r1); break;
+        case 6: dot_rows<TY, 6, Dec>(w, row_bytes, n, act, out, r0, r1); break;
+        case 7: dot_rows<TY, 7, Dec>(w, row_bytes, n, act, out, r0, r1); break;
+        case 8: dot_rows<TY, 8, Dec>(w, row_bytes, n, act, out, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            dot_rows_nt<TY, Dec>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
         }
     }
 }
@@ -649,10 +653,14 @@ void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_
 
 void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
+    const bool vp = zen5 && has_vpopcnt();
     switch (type) {
-        case 16: dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 17: dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 18: dot_rows_nt<18>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 16: vp ? dot_rows_nt<16, FmtX<16>>(nt, w, row_bytes, n, act, out, r0, r1)
+                    : dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 17: vp ? dot_rows_nt<17, FmtX<17>>(nt, w, row_bytes, n, act, out, r0, r1)
+                    : dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 18: vp ? dot_rows_nt<18, FmtX<18>>(nt, w, row_bytes, n, act, out, r0, r1)
+                    : dot_rows_nt<18>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 21: dot_rows_nt<21>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 22: dot_rows_nt<22>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;

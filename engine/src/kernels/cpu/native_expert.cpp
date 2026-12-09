@@ -567,7 +567,11 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (f.gu_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
+    static const bool q8k_512_env = [] {
+        const char* v = std::getenv("STRATA_Q8K_AVX512");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (f.gu_act == (int) kTQ8_K && (q8k_512_env || strata::core::rdna23_cpu_active())) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(x, dst, f.n_embd); return; }
     }
 #endif
@@ -585,7 +589,11 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (f.d_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
+    static const bool q8k_512_env_h = [] {
+        const char* v = std::getenv("STRATA_Q8K_AVX512");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (f.d_act == (int) kTQ8_K && (q8k_512_env_h || strata::core::rdna23_cpu_active())) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(h, dst, f.n_ff); return; }
     }
 #endif

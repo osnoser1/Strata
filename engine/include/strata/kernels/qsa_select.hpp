@@ -124,6 +124,9 @@ bool qsa_verify_select_f16_enabled();
 bool qsa_select_f16_decode(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                            int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s,
                            uint16_t* scores_f16, int32_t* ids, void* stream);
+/// STRATA_IDX_POOLED_F16=1 (CUDA sm_80+): store QsaState.idx_pooled natively in FP16 (halves VRAM & DRAM BW).
+bool qsa_idx_pooled_f16();
+void qsa_f32_to_f16_copy(const float* src, uint16_t* dst, int64_t n, void* stream);
 
 /// STRATA_SELECT_TWO_PASS=1 (the prompt path, CUDA sm_80+; the bound and the rule: qsa_two_pass.hpp).  A scores row
 /// that qsa_block_topk turns into exactly the ids of qsa_block_scores_tc's row: every block is scored once in

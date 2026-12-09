@@ -1046,6 +1046,74 @@ void dot_iq3_xxs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base
     for (int r = 0; r < 4; ++r) out[r] = 0.25f * hsum_float_8(accumf[r]);
 }
 
+void dot_iq3_s_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
+    const int nb = n / QK_K;
+    const uint8_t* wb = (const uint8_t*) w_base;
+    const block_iq3_s* rows[4] = {
+        (const block_iq3_s*) (wb + 0 * row_bytes),
+        (const block_iq3_s*) (wb + 1 * row_bytes),
+        (const block_iq3_s*) (wb + 2 * row_bytes),
+        (const block_iq3_s*) (wb + 3 * row_bytes),
+    };
+    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
+    const __m512i zero = _mm512_setzero_si512();
+
+    __m256 accumf[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+        }
+        const float yd = y[i].d;
+        const __m512i q8v[4] = {
+            _mm512_loadu_si512((const __m512i*) (y[i].qs +   0)),
+            _mm512_loadu_si512((const __m512i*) (y[i].qs +  64)),
+            _mm512_loadu_si512((const __m512i*) (y[i].qs + 128)),
+            _mm512_loadu_si512((const __m512i*) (y[i].qs + 192)),
+        };
+
+        for (int r = 0; r < 4; ++r) {
+            const block_iq3_s& bx = rows[r][i];
+            const uint8_t* STRATA_RESTRICT qs = bx.qs;
+            const uint8_t* STRATA_RESTRICT qh = bx.qh;
+            const uint8_t* STRATA_RESTRICT signs = bx.signs;
+            __m512i sumi0 = zero;
+            __m512i sumi1 = zero;
+            for (int j = 0; j < 4; ++j) {
+                const int ib32 = 2 * j;
+                const uint8_t* ps = qs + 8 * ib32;
+                const uint32_t h0 = qh[ib32 + 0];
+                const uint32_t h1 = qh[ib32 + 1];
+                const __m256i q2_lo = _mm256_set_epi32(
+                    (int) iq3s_grid[ps[ 7] | ((h0 << 1) & 256u)], (int) iq3s_grid[ps[ 6] | ((h0 << 2) & 256u)],
+                    (int) iq3s_grid[ps[ 5] | ((h0 << 3) & 256u)], (int) iq3s_grid[ps[ 4] | ((h0 << 4) & 256u)],
+                    (int) iq3s_grid[ps[ 3] | ((h0 << 5) & 256u)], (int) iq3s_grid[ps[ 2] | ((h0 << 6) & 256u)],
+                    (int) iq3s_grid[ps[ 1] | ((h0 << 7) & 256u)], (int) iq3s_grid[ps[ 0] | ((h0 << 8) & 256u)]);
+                const __m256i q2_hi = _mm256_set_epi32(
+                    (int) iq3s_grid[ps[15] | ((h1 << 1) & 256u)], (int) iq3s_grid[ps[14] | ((h1 << 2) & 256u)],
+                    (int) iq3s_grid[ps[13] | ((h1 << 3) & 256u)], (int) iq3s_grid[ps[12] | ((h1 << 4) & 256u)],
+                    (int) iq3s_grid[ps[11] | ((h1 << 5) & 256u)], (int) iq3s_grid[ps[10] | ((h1 << 6) & 256u)],
+                    (int) iq3s_grid[ps[ 9] | ((h1 << 7) & 256u)], (int) iq3s_grid[ps[ 8] | ((h1 << 8) & 256u)]);
+                const __m512i q2_512 = _mm512_inserti64x4(_mm512_castsi256_si512(q2_lo), q2_hi, 1);
+                uint64_t s64;
+                std::memcpy(&s64, signs + 4 * ib32, 8);
+                const __m512i q8s_512 = _mm512_mask_sub_epi8(q8v[j], _cvtu64_mask64(s64), zero, q8v[j]);
+                const __m512i p16 = _mm512_maddubs_epi16(q2_512, q8s_512);
+                const int16_t s1 = (int16_t) (2 * (bx.scales[j] & 0xf) + 1);
+                const int16_t s2 = (int16_t) (2 * (bx.scales[j] >>  4) + 1);
+                const __m512i sc16 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(s1)),
+                                                        _mm256_set1_epi16(s2), 1);
+                if (j & 1) sumi1 = _mm512_dpwssd_epi32(sumi1, p16, sc16);
+                else       sumi0 = _mm512_dpwssd_epi32(sumi0, p16, sc16);
+            }
+            const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+            const __m256i sum12 = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
+            accumf[r] = _mm256_fmadd_ps(_mm256_set1_ps(h2f(bx.d) * yd), _mm256_cvtepi32_ps(sum12), accumf[r]);
+        }
+    }
+    for (int r = 0; r < 4; ++r) out[r] = hsum_float_8(accumf[r]);
+}
+
 }  // namespace avx512
 
 namespace {
@@ -1068,6 +1136,7 @@ const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q6_K, Q8_K, q6_K_q8_K),
     ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),
     ENTRY_X4(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
+    ENTRY_X4(IQ3_S, Q8_K, iq3_s_q8_K),
 };
 #undef ENTRY_X4
 #undef ENTRY_ZMM

@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -478,7 +479,15 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            if (st.idx_pooled_f16) {
+                cudaStream_t ps = nullptr;
+                if (conversation_detail::private_stream(ps) != cudaSuccess)
+                    return fail(error, "idx_pooled_f16 stream");
+                strata::kernels::qsa_f32_to_f16_copy(st.idx_dead,
+                    reinterpret_cast<uint16_t*>(st.idx_pooled) + row * g.idx_key_dim, g.idx_key_dim, ps);
+            } else {
+                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            }
         }
     }
     const size_t tokens = c.ids.size();
@@ -510,7 +519,15 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            if (b.idx_pooled_f16) {
+                cudaStream_t ps = nullptr;
+                if (conversation_detail::private_stream(ps) != cudaSuccess)
+                    return fail(error, "idx_pooled_f16 stream");
+                strata::kernels::qsa_f32_to_f16_copy(a.idx_dead,
+                    reinterpret_cast<uint16_t*>(b.idx_pooled) + row * g.idx_key_dim, g.idx_key_dim, ps);
+            } else {
+                if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            }
         }
     }
     const size_t tokens = ids.size();

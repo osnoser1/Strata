@@ -5901,11 +5901,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                           m.attn, tp_bytes, m.cs);
 #endif
                     static const bool old_sel_run = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                    const bool sel_f16_5_run = strata::kernels::qsa_select_f16_enabled() && !old_sel_run;
+                    const bool sel_f16_5_run = (strata::kernels::qsa_select_f16_enabled() || st.idx_pooled_f16) && !old_sel_run;
                     const int64_t sel_step_run = sel_f16_5_run ? (m.sel_batch * 2) : m.sel_batch;
                     uint16_t* pooled16_run = nullptr;
                     int64_t pooled16_conv_run = 0;
-                    if (sel_f16_5_run && m.attn != nullptr && T > 0) {
+                    if (sel_f16_5_run && !st.idx_pooled_f16 && m.attn != nullptr && T > 0) {
                         const int64_t max_act = std::min<int64_t>(
                             m.max_blocks,
                             (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
@@ -10665,12 +10665,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
-                        const bool sel_f16_5 = strata::kernels::qsa_select_f16_enabled();
+                        const bool sel_f16_5 = strata::kernels::qsa_select_f16_enabled() || st.idx_pooled_f16;
                         const int64_t sel_step = sel_f16_5 ? (m.sel_batch * 2) : m.sel_batch;
                         uint16_t* pooled16_ptr = nullptr;
                         int64_t pooled16_conv = 0;
                         int64_t pooled16_start = 0;
-                        if (sel_f16_5 && m.attn != nullptr) {
+                        if (sel_f16_5 && !st.idx_pooled_f16 && m.attn != nullptr) {
                             const int64_t max_act = std::min<int64_t>(
                                 m.max_blocks,
                                 (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +

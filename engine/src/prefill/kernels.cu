@@ -3247,7 +3247,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
 // bits.
 constexpr int UC_BM = 128, UC_BD = 32;   // tokens, columns a stream
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800   // cp.async, bf16 mma: the kernel is empty before sm_80
-constexpr int UC_KC = 32, UC_LD = UC_KC + 8;   // k a slice, a staged row
+constexpr int UC_KC = 32, UC_LD = 32;   // k a slice, XOR-swizzled 16B row (zero bank conflicts)
 __device__ __forceinline__ void uc_pf_l2(const float* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 __device__ __forceinline__ void uc_cp16(void* s, const void* g) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(s)), "l"(g));
@@ -3271,13 +3271,14 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               uint16_t* __restrict__ mixed16,
                                                               uint16_t* __restrict__ mixed_h,
                                                               uint8_t* __restrict__ xa,
-                                                              int64_t T) {
+                                                              int64_t T, int swz_m) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_cuda_kernel geometry");
     union UpSmem {
         struct {
-            __align__(16) uint16_t sA[UC_BM][UC_LD];       // 10,240 B
-            __align__(16) uint16_t sB[HC * UC_BD][UC_LD];  // 10,240 B
+            __align__(16) uint16_t sA[UC_BM][UC_LD];       //  8,192 B (XOR-swizzled 16B: q ^ (r & 3))
+            __align__(16) uint16_t sB[HC * UC_BD][UC_LD];  //  8,192 B (XOR-swizzled 16B: q ^ (r & 3))
+            __align__(16) uint8_t pad_[4096];              // align half-buffer to 20,480 B (matches ep[buf])
         } g[2];                                            // 40,960 B
         struct {
             __align__(16) float sR[UC_BM][UC_BD];          // 16,384 B (XOR-swizzled float4: q ^ (r & 7))
@@ -3290,14 +3291,24 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
             __align__(16) uint16_t sO[2][UC_BM][UC_BD];    // 16,384 B (XOR-swizzled uint4: q ^ (r & 3))
         } out;                                             // 32,768 B <= 40,960 B
     };
-    static_assert(sizeof(UpSmem) == sizeof(uint16_t) * 2 * (UC_BM + HC * UC_BD) * UC_LD,
+    static_assert(sizeof(UpSmem) == 40960,
                   "ep/out must fit inside g[2] with zero extra SMEM");
     __shared__ UpSmem sm;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
-    // blocks column-tile fastest: the blocks in flight share a token tile (its lo16 rows stay in L2, the epilogue's R
-    // reads run along rows)
-    const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
-    const int d0 = blockIdx.x * UC_BD;
+    int bx = (int) blockIdx.x, by = (int) blockIdx.y;
+    if (swz_m > 1) {
+        const int gx = (int) gridDim.x, gy = (int) gridDim.y;
+        const int lid = by * gx + bx;
+        const int grp_sz = swz_m * gx;
+        const int grp = lid / grp_sz;
+        const int rem = lid - grp * grp_sz;
+        const int m0 = grp * swz_m;
+        const int mlen = (gy - m0 < swz_m) ? (gy - m0) : swz_m;
+        bx = rem / mlen;
+        by = m0 + (rem - bx * mlen);
+    }
+    const int64_t t0 = (int64_t) by * UC_BM;
+    const int d0 = bx * UC_BD;
     // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM
     for (int i = tid; i < UC_BM * HC; i += 256) {
         const int64_t t = t0 + (i >> 2);
@@ -3308,9 +3319,10 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
         for (int k = 0; k < 2; ++k) {
             const int i = tid + k * 256;
             const int r = i >> 2, q = i & 3;
+            const int sw = (q ^ (r & 3)) * 8;
             const int64_t t = t0 + r < T ? t0 + r : T - 1;   // the last tile's missing rows read a real row, unused
-            uc_cp16(&sm.g[buf].sA[r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
-            uc_cp16(&sm.g[buf].sB[r][q * 8], wu + ((int64_t) (r >> 5) * N + d0 + (r & 31)) * LR + kc * UC_KC + q * 8);
+            uc_cp16(&sm.g[buf].sA[r][sw], lo16 + t * LR + kc * UC_KC + q * 8);
+            uc_cp16(&sm.g[buf].sB[r][sw], wu + ((int64_t) (r >> 5) * N + d0 + (r & 31)) * LR + kc * UC_KC + q * 8);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -3361,11 +3373,17 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
         for (int ks = 0; ks < UC_KC / 16; ++ks) {
             unsigned a[2][4];
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) uc_ldm4(a[mt], &sm.g[buf].sA[wm * 32 + mt * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
+            for (int mt = 0; mt < 2; ++mt) {
+                const int ra = wm * 32 + mt * 16 + (lane & 15);
+                const int qa = ks * 2 + (lane >> 4);
+                uc_ldm4(a[mt], &sm.g[buf].sA[ra][(qa ^ (ra & 3)) * 8]);
+            }
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
                 unsigned b[4];   // b[0..1]: columns 0-7 of this warp's 16, b[2..3]: 8-15 (k 0-7, 8-15 each)
-                uc_ldm4(b, &sm.g[buf].sB[c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3)][ks * 16 + ((lane >> 3) & 1) * 8]);
+                const int rb = c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3);
+                const int qb = ks * 2 + ((lane >> 3) & 1);
+                uc_ldm4(b, &sm.g[buf].sB[rb][(qb ^ (rb & 3)) * 8]);
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     uc_mma(acc[mt][c][0], a[mt], b[0], b[1]);
@@ -3472,8 +3490,8 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
         }
     }
     if (xa) {
-        const int sub = blockIdx.x & 1;
-        const int64_t blk64 = blockIdx.x >> 1;
+        const int sub = bx & 1;
+        const int64_t blk64 = bx >> 1;
         const int64_t nblk_row = N / 64;
         for (int r = warp; r < UC_BM; r += 8) {
             const int64_t t = t0 + r;
@@ -3655,8 +3673,14 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return good;
     });
     if (!ok) return false;
+    static const int uc_swz_m = [] {
+        const char* v = std::getenv("STRATA_UC_SWZ");
+        if (!v || !v[0] || v[0] == '0') return 0;
+        const int n = std::atoi(v);
+        return n > 1 ? n : 4;
+    }();
     gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, xa, T);
+        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, xa, T, uc_swz_m);
     check("gr_upmix");
     return true;
 #endif

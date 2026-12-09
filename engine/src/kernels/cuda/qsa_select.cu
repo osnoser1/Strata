@@ -883,6 +883,7 @@ block_scores_tc_v2_f16out_kernel(const float* __restrict__ pooled, const uint16_
 
 constexpr int TCFQ16_ITER = 4;
 
+template <bool POOLED_F16>
 __global__ void __launch_bounds__(128, 4)
 block_scores_tc_v2_f16out_q16_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                                      const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks,
@@ -927,15 +928,27 @@ block_scores_tc_v2_f16out_q16_kernel(const float* __restrict__ pooled, const flo
         const int64_t b0 = b_first + (int64_t) it * TCF4_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
         if (it > 0) __syncthreads();
+        if constexpr (POOLED_F16) {
+            const uint16_t* pooled16 = reinterpret_cast<const uint16_t*>(pooled);
 #pragma unroll
-        for (int i = t; i < TCF4_NB * (IDX_DIM / 4); i += 128) {
-            const int r = i >> 5, c = i & 31;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
-            const uint32_t p0 = pack_f16x2<false>(v.x, v.y);
-            const uint32_t p1 = pack_f16x2<false>(v.z, v.w);
-            const int col_swz = (2 * c) ^ ((r & 7) << 2);
-            *reinterpret_cast<uint2*>(&S.sK[r][col_swz]) = make_uint2(p0, p1);
+            for (int i = t; i < TCF4_NB * (IDX_DIM / 8); i += 128) {
+                const int r = i >> 4, c = i & 15;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (b0 + r < b_lim) v = reinterpret_cast<const uint4*>(pooled16 + (b0 + r) * IDX_DIM)[c];
+                const int col_swz = (4 * c) ^ ((r & 7) << 2);
+                *reinterpret_cast<uint4*>(&S.sK[r][col_swz]) = v;
+            }
+        } else {
+#pragma unroll
+            for (int i = t; i < TCF4_NB * (IDX_DIM / 4); i += 128) {
+                const int r = i >> 5, c = i & 31;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+                const uint32_t p0 = pack_f16x2<false>(v.x, v.y);
+                const uint32_t p1 = pack_f16x2<false>(v.z, v.w);
+                const int col_swz = (2 * c) ^ ((r & 7) << 2);
+                *reinterpret_cast<uint2*>(&S.sK[r][col_swz]) = make_uint2(p0, p1);
+            }
         }
         __syncthreads();
         uint32_t acc0[4][2];
@@ -5048,7 +5061,8 @@ bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_i
     (void) pooled_f16_buf; (void) pooled_f16_convert_blocks; (void) pooled_f16_start_block;
     return false;
 #else
-    if (!qsa_select_f16_enabled() || nq <= 0 || nq > TS_MAXQ || max_blocks <= 0) return false;
+    const bool pf16 = qsa_idx_pooled_f16();
+    if ((!qsa_select_f16_enabled() && !pf16) || nq <= 0 || nq > TS_MAXQ || max_blocks <= 0) return false;
     if (s.idx_n_head != IDX_HEADS || s.idx_dim != IDX_DIM || s.idx_block != R ||
         cap < qsa_selection_width(kTopkMaxCells, s)) return false;
     int dev = 0;
@@ -5076,8 +5090,9 @@ bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_i
         cudaGetLastError();
         carved[dev].store(true, std::memory_order_release);
     }
-    const bool use_p16 = pooled_f16_buf != nullptr && (((uintptr_t) pooled_f16_buf & 15u) == 0);
-    if (use_p16 && pooled_f16_convert_blocks > pooled_f16_start_block) {
+    const uint16_t* p16_src = pf16 ? reinterpret_cast<const uint16_t*>(pooled) : pooled_f16_buf;
+    const bool use_p16 = p16_src != nullptr && (((uintptr_t) p16_src & 15u) == 0);
+    if (!pf16 && use_p16 && pooled_f16_convert_blocks > pooled_f16_start_block) {
         const int64_t s0 = pooled_f16_start_block > 0 ? pooled_f16_start_block : 0;
         const int64_t nblk = pooled_f16_convert_blocks - s0;
         const int64_t n4 = nblk * (IDX_DIM / 4);
@@ -5088,7 +5103,7 @@ bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_i
     const dim3 grid((unsigned) ((nq + TCF4_QT - 1) / TCF4_QT), (unsigned) btiles_f16);
     if (use_p16) {
         block_scores_tc_v2_f16out_kernel<true><<<grid, 256, 0, cs>>>(
-            pooled, pooled_f16_buf, q_idx, steps, nq, max_blocks, reach, scores_f16);
+            pooled, p16_src, q_idx, steps, nq, max_blocks, reach, scores_f16);
     } else {
         block_scores_tc_v2_f16out_kernel<false><<<grid, 256, 0, cs>>>(
             pooled, nullptr, q_idx, steps, nq, max_blocks, reach, scores_f16);
@@ -5103,6 +5118,29 @@ bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_i
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_select_f16_run: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
+#endif
+}
+
+bool qsa_idx_pooled_f16() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_IDX_POOLED_F16");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+#endif
+}
+
+void qsa_f32_to_f16_copy(const float* src, uint16_t* dst, int64_t n, void* stream) {
+#if defined(__HIPCC__)
+    (void) src; (void) dst; (void) n; (void) stream;
+#else
+    if (n <= 0 || (n & 3) != 0) return;
+    const int64_t n4 = n >> 2;
+    f32_to_f16_pooled_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(src), reinterpret_cast<uint2*>(dst), n4);
 #endif
 }
 
@@ -5126,7 +5164,8 @@ bool qsa_select_f16_decode(const float* pooled, const float* dead, const float* 
     (void) s; (void) scores_f16; (void) ids; (void) stream;
     return false;
 #else
-    if (!qsa_verify_select_f16_enabled() || nq <= 0 || nq > TS_MAXQ || max_blocks <= 0) return false;
+    const bool pf16 = qsa_idx_pooled_f16();
+    if ((!qsa_verify_select_f16_enabled() && !pf16) || nq <= 0 || nq > TS_MAXQ || max_blocks <= 0) return false;
     if (s.idx_n_head != IDX_HEADS || s.idx_dim != IDX_DIM || s.idx_block != R ||
         cap < qsa_selection_width(kTopkMaxCells, s)) return false;
     int dev = 0;
@@ -5135,7 +5174,7 @@ bool qsa_select_f16_decode(const float* pooled, const float* dead, const float* 
     int ok = sm80_ok[dev].load(std::memory_order_acquire);
     if (ok == 0) {
         cudaFuncAttributes fa{};
-        const bool is80 = cudaFuncGetAttributes(&fa, block_scores_tc_v2_f16out_q16_kernel) == cudaSuccess &&
+        const bool is80 = cudaFuncGetAttributes(&fa, block_scores_tc_v2_f16out_q16_kernel<false>) == cudaSuccess &&
                           fa.binaryVersion >= 80;
         cudaGetLastError();
         ok = is80 ? 1 : -1;
@@ -5147,8 +5186,13 @@ bool qsa_select_f16_decode(const float* pooled, const float* dead, const float* 
     if (btiles > 65535 || (nq + 15) / 16 > 65535) return false;
     const cudaStream_t cs = (cudaStream_t) stream;
     const dim3 grid((unsigned) ((nq + 15) / 16), (unsigned) btiles);
-    block_scores_tc_v2_f16out_q16_kernel<<<grid, 128, 0, cs>>>(
-        pooled, q_idx, steps, nq, max_blocks, max_blocks, scores_f16);
+    if (pf16) {
+        block_scores_tc_v2_f16out_q16_kernel<true><<<grid, 128, 0, cs>>>(
+            pooled, q_idx, steps, nq, max_blocks, max_blocks, scores_f16);
+    } else {
+        block_scores_tc_v2_f16out_q16_kernel<false><<<grid, 128, 0, cs>>>(
+            pooled, q_idx, steps, nq, max_blocks, max_blocks, scores_f16);
+    }
     block_scores_tail_f16_kernel<<<(unsigned) nq, 32, 0, cs>>>(dead, q_idx, steps, max_blocks, scores_f16);
     if (max_blocks > 12288) {
         block_topk_sample_f16_kernel<<<(unsigned) nq, TK_T, 0, cs>>>(scores_f16, steps, max_blocks, cap, ids);
