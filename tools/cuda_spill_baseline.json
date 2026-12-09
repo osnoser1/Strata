@@ -111,12 +111,6 @@
         "reason": "inherited, not yet fixed"
       },
       {
-        "name": "strata::prefill::fused::{anonymous}::native_kernel<14, true, 4, 512, false>",
-        "stack": 64,
-        "local": 0,
-        "reason": "inherited, not yet fixed"
-      },
-      {
         "name": "strata::prefill::mmq::{anonymous}::iq4_w4a8_kernel<false, strata::prefill::mmq::{anonymous}::Cfg<104, 2, 1, 1, 72, 1>>",
         "stack": 32,
         "local": 0,

@@ -51894,6 +51894,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSED_IQ1M",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3465,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "prefill",
+   "note": "[DRAFT] CUDA sm_80+ (opt-in, default off): an IQ1_M gate/up with an IQ4_NL or Q2_0 down (GSQ-RCO-IQ3_XXS's one IQ1_M layer) on the fused native kernels where they run (STRATA_PF_FUSED=1 or the small-card prompt path); unset, those layers keep the FP16 path. No KL gate run yet.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_FUSED_IQ2S",
    "backends": [
     "cuda-hip"
