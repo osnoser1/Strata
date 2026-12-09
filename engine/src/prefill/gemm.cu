@@ -93,6 +93,58 @@ __global__ void quant_f16_to_i8_rows_kernel(const __half* __restrict__ src, int8
     if (r >= rows) return;
     const __half* sr = src + r * cols;
     int8_t* dr = dst + r * cols;
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (cols == 2048 || cols == 4096) {
+        // Fast single-pass register path: 256 threads x 8 (or 16) halves via uint4 loads (halves DRAM reads).
+        const int n_u4 = (cols == 2048) ? 1 : 2;
+        const uint4* sr8 = reinterpret_cast<const uint4*>(sr);
+        uint2* dr8 = reinterpret_cast<uint2*>(dr);
+        float v[16];
+        float amax = 0.0f;
+#pragma unroll
+        for (int k = 0; k < n_u4; ++k) {
+            const uint4 raw = sr8[k * 256 + threadIdx.x];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+            v[k * 8 + 0] = f0.x; v[k * 8 + 1] = f0.y; v[k * 8 + 2] = f1.x; v[k * 8 + 3] = f1.y;
+            v[k * 8 + 4] = f2.x; v[k * 8 + 5] = f2.y; v[k * 8 + 6] = f3.x; v[k * 8 + 7] = f3.y;
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+        }
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        if (lane == 0) sm[warp] = amax;
+        __syncthreads();
+        if (warp == 0) {
+            amax = lane < 8 ? sm[lane] : 0.0f;
+            for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            if (lane == 0) sm[0] = amax;
+        }
+        __syncthreads();
+        const float row_amax = sm[0];
+        const float scale = row_amax / 127.0f;
+        const float inv = row_amax > 0.0f ? (127.0f / row_amax) : 0.0f;
+        if (threadIdx.x == 0) scales[r] = scale;
+#pragma unroll
+        for (int k = 0; k < n_u4; ++k) {
+            char4 c0, c1;
+            c0.x = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 0] * inv)));
+            c0.y = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 1] * inv)));
+            c0.z = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 2] * inv)));
+            c0.w = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 3] * inv)));
+            c1.x = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 4] * inv)));
+            c1.y = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 5] * inv)));
+            c1.z = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 6] * inv)));
+            c1.w = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 7] * inv)));
+            uint2 out;
+            out.x = *reinterpret_cast<const uint32_t*>(&c0);
+            out.y = *reinterpret_cast<const uint32_t*>(&c1);
+            dr8[k * 256 + threadIdx.x] = out;
+        }
+        return;
+    }
     float amax = 0.0f;
     const int64_t cols2 = cols >> 1;
     const __half2* sr2 = reinterpret_cast<const __half2*>(sr);
@@ -101,8 +153,6 @@ __global__ void quant_f16_to_i8_rows_kernel(const __half* __restrict__ src, int8
         amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
     }
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    __shared__ float sm[8];
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     if (lane == 0) sm[warp] = amax;
     __syncthreads();
     if (warp == 0) {
@@ -134,11 +184,9 @@ __global__ void quant_f16_to_i8_rows_kernel(const __half* __restrict__ src, int8
 __global__ void w8a8_rescale_i32_to_f32_kernel(float* __restrict__ Y, const float* __restrict__ w_scale,
                                                const float* __restrict__ x_scale, int64_t T, int64_t N, int64_t ldy) {
     const int64_t n4 = N >> 2;
-    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t total = T * n4;
-    if (idx >= total) return;
-    const int64_t t = idx / n4;
-    const int64_t c4 = idx - t * n4;
+    const int64_t c4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t t = blockIdx.y;
+    if (c4 >= n4 || t >= T) return;
     const float xs = x_scale[t];
     const float4 ws = reinterpret_cast<const float4*>(w_scale)[c4];
     float* row = Y + t * ldy + (c4 << 2);
@@ -1466,7 +1514,7 @@ void Gemm::quant_f16_to_i8(const uint16_t* src, int8_t* dst, float* scales, int6
 }
 
 bool Gemm::w8a8_f16(const uint16_t* X, const int8_t* W_i8, const float* W_scale, float* Y, int64_t T, int64_t N,
-                    int64_t K, int64_t ldy, void* x_scratch, size_t x_scratch_bytes) {
+                    int64_t K, int64_t ldy, void* x_scratch, size_t x_scratch_bytes, bool x_cached) {
 #if !defined(__HIPCC__)
     if (T <= 0 || N <= 0 || K <= 0 || (N & 3) != 0 || (K & 3) != 0) return false;
     if (ldy <= 0) ldy = N;
@@ -1476,17 +1524,19 @@ bool Gemm::w8a8_f16(const uint16_t* X, const int8_t* W_i8, const float* W_scale,
     if (x_scratch == nullptr || x_i8_bytes + x_s_bytes > x_scratch_bytes) return false;
     int8_t* X_i8 = static_cast<int8_t*>(x_scratch);
     float* X_scale = reinterpret_cast<float*>(static_cast<uint8_t*>(x_scratch) + x_i8_bytes);
-    quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
-        reinterpret_cast<const __half*>(X), X_i8, X_scale, T, K);
+    if (!x_cached) {
+        quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+            reinterpret_cast<const __half*>(X), X_i8, X_scale, T, K);
+    }
     const int32_t i1 = 1, i0 = 0;
     const cublasStatus_t st = cublasGemmEx(
         (cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &i1,
         W_i8, CUDA_R_8I, (int) K, X_i8, CUDA_R_8I, (int) K, &i0, Y, CUDA_R_32I, (int) ldy,
         CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
     if (st != CUBLAS_STATUS_SUCCESS) return false;
-    const int64_t total = T * (N >> 2);
-    const unsigned blocks = (unsigned) ((total + 255) / 256);
-    w8a8_rescale_i32_to_f32_kernel<<<blocks, 256, 0, (cudaStream_t) stream_>>>(Y, W_scale, X_scale, T, N, ldy);
+    const int64_t n4 = N >> 2;
+    const dim3 grid((unsigned) ((n4 + 255) / 256), (unsigned) T);
+    w8a8_rescale_i32_to_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream_>>>(Y, W_scale, X_scale, T, N, ldy);
     return true;
 #else
     (void) X; (void) W_i8; (void) W_scale; (void) Y; (void) T; (void) N; (void) K; (void) ldy;

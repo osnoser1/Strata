@@ -10194,6 +10194,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             LayerW16Slot lw_slots[7];
             int64_t lw_off = 0;
             size_t lw_i8_off = 0;
+            const uint16_t* lw_last_x = nullptr;
+            int64_t lw_last_t = 0, lw_last_k = 0;
+            size_t lw_last_xoff = 0;
             static const bool pf_gemm_w8a8 = [] {
                 const char* e = std::getenv("STRATA_PF_GEMM_W8A8");
                 return e != nullptr && std::atoi(e) != 0;
@@ -10231,14 +10234,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             sl.w_scale = reinterpret_cast<float*>(sc_base + lw_i8_off + w_i8_bytes);
                             m.gemm.quant_f16_to_i8(tmp_f16, sl.w_i8, sl.w_scale, w->ne1, w->ne0);
                             lw_i8_off += need_i8;
+                            lw_last_x = nullptr;
                             sl.is_i8 = true;
                             sl.ready = true;
                         }
                     }
                     if (sl.ready && sl.is_i8) {
                         const size_t x_room = sc_total > lw_i8_off ? sc_total - lw_i8_off : 0;
+                        const bool x_hit = (X == lw_last_x && T == lw_last_t && w->ne0 == lw_last_k && lw_i8_off == lw_last_xoff);
                         if (m.gemm.w8a8_f16(X, sl.w_i8, sl.w_scale, Y, T, w->ne1, w->ne0, 0,
-                                            sc_base + lw_i8_off, x_room)) {
+                                            sc_base + lw_i8_off, x_room, x_hit)) {
+                            lw_last_x = X;
+                            lw_last_t = T;
+                            lw_last_k = w->ne0;
+                            lw_last_xoff = lw_i8_off;
                             return true;
                         }
                     }
@@ -10275,6 +10284,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             int64_t pooled16_ready = 0;
             int64_t pooled16_seg = -1;
             for (int64_t c = 0; c < nc; ++c) {
+                lw_last_x = nullptr;
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
                 core::progress_beat();
                 const LmSub& sub = subs[(size_t) c];
