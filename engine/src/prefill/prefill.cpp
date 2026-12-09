@@ -10184,9 +10184,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #else
             const bool layer_w16_ok = false;
 #endif
-            struct LayerW16Slot { uint16_t* dst = nullptr; bool ready = false; };
+            struct LayerW16Slot {
+                uint16_t* dst = nullptr;
+                int8_t* w_i8 = nullptr;
+                float* w_scale = nullptr;
+                bool ready = false;
+                bool is_i8 = false;
+            };
             LayerW16Slot lw_slots[7];
             int64_t lw_off = 0;
+            size_t lw_i8_off = 0;
+            static const bool pf_gemm_w8a8 = [] {
+                const char* e = std::getenv("STRATA_PF_GEMM_W8A8");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
             auto lw_proj = [&](const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name, int slot_idx) -> bool {
 #if !defined(STRATA_USE_HIP)
                 static const int pf_dense_i8 = [] {
@@ -10202,9 +10213,43 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         return true;
                     }
                 }
+                if (pf_gemm_w8a8 && layer_w16_ok && w && w->native_data && w->native_type >= 0 && w->native_type != 40 &&
+                    T >= 64 && (w->ne0 & 15) == 0 && (w->ne1 & 15) == 0) {
+                    auto& sl = lw_slots[slot_idx];
+                    const size_t sc_total = (size_t) m.gemm.scratch_elems() * 2u;
+                    uint8_t* const sc_base = reinterpret_cast<uint8_t*>(m.gemm.scratch());
+                    if (!sl.ready) {
+                        const int64_t elems = w->ne0 * w->ne1;
+                        const size_t w_i8_bytes = ((size_t) elems + 255u) & ~255u;
+                        const size_t w_s_bytes = (((size_t) w->ne1 * sizeof(float)) + 255u) & ~255u;
+                        const size_t need_i8 = w_i8_bytes + w_s_bytes;
+                        const size_t tmp_f16_bytes = (size_t) elems * 2u;
+                        if (lw_i8_off + need_i8 + tmp_f16_bytes <= sc_total) {
+                            uint16_t* const tmp_f16 = m.gemm.scratch() + (m.gemm.scratch_elems() - elems);
+                            strata::kernels::dequant_f16(w->native_type, w->native_data, 0, w->ne1, w->ne0, tmp_f16, cs);
+                            sl.w_i8 = reinterpret_cast<int8_t*>(sc_base + lw_i8_off);
+                            sl.w_scale = reinterpret_cast<float*>(sc_base + lw_i8_off + w_i8_bytes);
+                            m.gemm.quant_f16_to_i8(tmp_f16, sl.w_i8, sl.w_scale, w->ne1, w->ne0);
+                            lw_i8_off += need_i8;
+                            sl.is_i8 = true;
+                            sl.ready = true;
+                        }
+                    }
+                    if (sl.ready && sl.is_i8) {
+                        const size_t x_room = sc_total > lw_i8_off ? sc_total - lw_i8_off : 0;
+                        if (m.gemm.w8a8_f16(X, sl.w_i8, sl.w_scale, Y, T, w->ne1, w->ne0, 0,
+                                            sc_base + lw_i8_off, x_room)) {
+                            return true;
+                        }
+                    }
+                }
 #endif
                 if (!layer_w16_ok || !w || !w->native_data || w->native_type < 0 || w->native_type == 40) {
                     return native_proj(m.gemm, w, X, Y, T, name, err);
+                }
+                if (lw_i8_off > 0) {
+                    const int64_t min_off = (((int64_t) lw_i8_off + 1) / 2 + 127) & ~127ll;
+                    if (lw_off < min_off) lw_off = min_off;
                 }
                 auto& sl = lw_slots[slot_idx];
                 if (!sl.ready) {

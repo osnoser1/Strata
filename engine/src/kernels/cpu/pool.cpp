@@ -1644,6 +1644,13 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         nfmt_ = &f;
         narithmetic_ = arithmetic;
         if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
+            // R28: sort mjobs_[0..nb-1] by nt descending so heavy experts start GU first (avoids head-of-line spin-wait in dep_task).
+            for (int i = 1; i < nb; ++i) {
+                ExpertJobMulti key = mjobs_[i];
+                int j = i - 1;
+                while (j >= 0 && mjobs_[j].nt < key.nt) { mjobs_[j + 1] = mjobs_[j]; --j; }
+                mjobs_[j + 1] = key;
+            }
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
             dep_nb_ = nb;
