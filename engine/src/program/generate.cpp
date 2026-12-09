@@ -9151,7 +9151,6 @@ int main(int argc, char** argv) {
                         : multi_gpu || !stages.empty() ? "it supports one GPU only"
                         : o.batch > 0 ? "it does not support --batch"
                         : o.pipeline_windows > 0 ? "it does not support --pipeline-windows"
-                        : o.short_read > 0 ? "it needs --short-read 0"
                         : o.expert_cache != 1 && o.expert_cache >= 0 ? "it needs --expert-cache 1 or auto"
                         : (o.mtp.empty() && !df2_alias_ok) ? "it needs --mtp or --draft dflash2 with an existing --mtp-draft-vocab (not STRATA_DF2_HEAD=native)"
                         : !native_head.loaded() ? "it needs the native output head"
@@ -13239,6 +13238,8 @@ int main(int argc, char** argv) {
             int32_t first = -1;            // the first slot it may lend, for the chunk that was chosen
             int32_t first_now = -1;        // where its buffers are laid out now
             int64_t lent_chunk = 0;
+            bool partial = false;          // R14 STRATA_PARTIAL_LOAN: only the slots the layout takes are lent
+            uint64_t partial_bytes = 0;    // R14b: the bytes of the region that partial loan covers
             std::vector<std::pair<int32_t, int32_t>> lent;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
@@ -16607,7 +16608,7 @@ int main(int argc, char** argv) {
                 const int32_t* r = a_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -20640,7 +20641,8 @@ int main(int argc, char** argv) {
                 return 0;
             };
             if (mtp_room_open && room_close("left open") != 0) return 1;
-            if (o.prefill_head_alias && native_head.loaded()) {
+            auto head_alias_acquire = [&]() -> int {
+                if (!o.prefill_head_alias || !native_head.loaded()) return 0;
                 const auto head_t0 = Clock::now();
                 native_head.unload();
                 sp.reset();
@@ -20651,7 +20653,9 @@ int main(int argc, char** argv) {
                 arm_prompt_helpers();   // the rebuild above dropped them (they live inside the layout)
                 std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
-            }
+                return 0;
+            };
+            if (kvg.on && head_alias_acquire() != 0) return 1;
             auto kv_quiesce = adapt_quiesce;
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
@@ -22140,8 +22144,25 @@ int main(int argc, char** argv) {
                 const int64_t floor_t = Prefill::stream_all_min_tokens();
                 const bool tail_ok = tail_loan_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
                                      !o.prefill_head_alias && o.batch <= 1;
+                // R14 STRATA_PARTIAL_LOAN=1 (--prefill-head-alias, one card): a read of at most one chunk lends only the
+                // slots its layout takes (Prefill::borrow_used_bytes from the region's start); the slots past it keep
+                // their experts, which the read uses as resident and which need no refill.  Longer reads lend the
+                // whole region as before (the layer-major walk carves its buffers from the region's tail).
+                static const bool partial_env = [] { const char* v = std::getenv("STRATA_PARTIAL_LOAN"); return v != nullptr && v[0] == '1'; }();
+                // R14b: a longer read (the layer-major walk) lends the layout's slots plus the ones its super-chunk's
+                // buffers take from the region's tail (Prefill::lm_tail_need); STRATA_PARTIAL_LOAN_LM=0 keeps the
+                // whole-region loan for those.
+                static const bool partial_lm_env = [] { const char* v = std::getenv("STRATA_PARTIAL_LOAN_LM"); return v == nullptr || v[0] != '0'; }();
+                const bool multi_chunk = tokens > o.prefill_chunk;
+                const bool want_partial = partial_env && o.prefill_head_alias && pf_parts.size() == 1 && stages.empty() &&
+                                          !multi_gpu && !peer.valid() && (!multi_chunk || partial_lm_env);
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
+                    if (!p.lent.empty() && p.partial) {
+                        const uint64_t need_now = want_partial ? p.sp->borrow_used_bytes() + (multi_chunk ? p.sp->lm_tail_need(tokens) : 0) : UINT64_MAX;
+                        if (need_now > p.partial_bytes)
+                            if (!refill_one(p, e)) return false;   // a longer read after a partial loan: lend again for it
+                    }
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
@@ -22227,10 +22248,37 @@ int main(int argc, char** argv) {
                                              std::chrono::duration<double, std::milli>(Clock::now() - t_rl).count());
                         }
                     }
+                    int32_t lend_end = (int32_t) p.cache->slots();
+                    p.partial = false;
+                    p.partial_bytes = 0;
+                    uint64_t lm_need = 0;
+                    if (want_partial && first >= 0) {
+                        const uint64_t layout_b = p.sp->borrow_used_bytes();
+                        lm_need = multi_chunk ? p.sp->lm_tail_need(tokens) : 0;
+                        const uint64_t used = layout_b + lm_need;
+                        const uint8_t* base = p.cache->device_slot(first);
+                        if (layout_b > 0 && base != nullptr) {
+                            int32_t end = first;
+                            while (end < (int32_t) p.cache->slots() && p.cache->device_slot(end) < base + used) ++end;
+                            if (end < lend_end) {
+                                lend_end = end;
+                                p.partial = true;
+                                p.partial_bytes = used;
+                            }
+                        }
+                    }
+                    // the layer-major buffers: the lent tail past the layout (lm_need bytes), none on a one-chunk
+                    // partial loan, the whole tail on a full one
+                    p.sp->set_borrow_tail_use(!p.partial || lm_need > 0);
+                    p.sp->set_borrow_tail_limit(p.partial ? lm_need : UINT64_MAX);
+                    if (trace && p.partial)
+                        std::fprintf(stderr, "strata trace: partial loan: slots [%d, %d) of %d (%.0f MiB of the layout + %.0f MiB for the layer-major walk)\n",
+                                     (int) first, (int) lend_end, (int) p.cache->slots(), (double) p.sp->borrow_used_bytes() / 1048576.0,
+                                     (double) lm_need / 1048576.0);
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
-                            if (host_res[i] >= first) {
+                            if (host_res[i] >= first && host_res[i] < lend_end) {
                                 p.lent.emplace_back((int32_t) i, host_res[i]);
                                 host_res[i] = strata::core::kNotResident;
                                 any = true;
@@ -23097,6 +23145,7 @@ int main(int argc, char** argv) {
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
+                if (win && o.prefill_head_alias && !native_head.loaded() && head_restore() != 0) return 1;
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
@@ -23105,6 +23154,7 @@ int main(int argc, char** argv) {
                 // another, and the loan decides which experts are read in place: bits)
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
+                if (!win && head_alias_acquire() != 0) return 1;
                 if (!win && !lend(to - at, err, plan_lend)) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;

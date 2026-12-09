@@ -153,10 +153,11 @@ __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
     }
     output4[c4] = sum;
 }
+template <bool GATED = false>
 __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4_,
                                       const int32_t* dst_, const int32_t* count_,
                                       const float* weights_, const float4* shared4_,
-                                      float4* output4_, int64_t n4) {
+                                      const float* shared_gate_, float4* output4_, int64_t n4) {
     pdl_trigger();
     pdl_wait();
     const float4* STRATA_PDL_RESTRICT parts4 = parts4_;
@@ -199,10 +200,18 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
         sum.w = fmaf(p.w, w, sum.w);
     }
     const float4 sh = shared4[c4];
-    sum.x += sh.x;
-    sum.y += sh.y;
-    sum.z += sh.z;
-    sum.w += sh.w;
+    if constexpr (GATED) {
+        const float g = __fdividef(1.0f, 1.0f + __expf(-shared_gate[tk]));
+        sum.x += __fmul_rn(sh.x, g);
+        sum.y += __fmul_rn(sh.y, g);
+        sum.z += __fmul_rn(sh.z, g);
+        sum.w += __fmul_rn(sh.w, g);
+    } else {
+        sum.x += sh.x;
+        sum.y += sh.y;
+        sum.z += sh.z;
+        sum.w += sh.w;
+    }
     output4[c4] = sum;
 }
 bool valid_span(const void* p, size_t bytes) {
@@ -266,10 +275,23 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
     if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
         throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens (16 in a wide build)");
     const int64_t n4 = n_embd >> 2;
-    launch_pdl(combine_k10_vec4_hits, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+    launch_pdl(combine_k10_vec4_hits<false>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
                static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts),
                reinterpret_cast<const float4*>(hits), dst, count, weights, reinterpret_cast<const float4*>(shared),
-               reinterpret_cast<float4*>(output), n4);
+               (const float*) nullptr, reinterpret_cast<float4*>(output), n4);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_moe_combine_multi_hits_added_gated(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
+                                               const float* weights, const float* shared, const float* shared_gate, float* output,
+                                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
+    if (!stream || !shared_gate || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
+        throw std::invalid_argument("native MoE combine (hits added, gated) requires aligned spans and shared_gate");
+    const int64_t n4 = n_embd >> 2;
+    launch_pdl(combine_k10_vec4_hits<true>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0,
+               static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts),
+               reinterpret_cast<const float4*>(hits), dst, count, weights, reinterpret_cast<const float4*>(shared),
+               shared_gate, reinterpret_cast<float4*>(output), n4);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

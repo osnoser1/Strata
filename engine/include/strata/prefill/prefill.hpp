@@ -96,6 +96,18 @@ public:
     /// floor may bring into it (a layout that is not fused takes any chunk it has: INT64_MAX).
     int64_t layout_tail() const;
     int64_t tail_room() const;
+    /// R13+: the bytes at the start of the borrowed region the layout in place takes (its end, 256-aligned); 0 when
+    /// nothing is borrowed, the whole region when the layout spilled.  Slots past it hold their experts untouched.
+    uint64_t borrow_used_bytes() const;
+    /// R14 (STRATA_PARTIAL_LOAN): false while the request lent only the slots the layout takes, so the layer-major
+    /// buffers must not be carved from the region's unused tail (those slots still serve their experts).
+    void set_borrow_tail_use(bool on);
+    /// R14b: at most `bytes` of the region's unused tail may hold the layer-major buffers (the slots lent past the
+    /// layout's end); UINT64_MAX: the whole tail.  A super-chunk larger than that is allocated on its own.
+    void set_borrow_tail_limit(uint64_t bytes);
+    /// R14b: the device bytes lm_prepare would carve for a read of `n` tokens with the rows in VRAM (an upper bound
+    /// with slack; 0 when the walk would not run for it).
+    uint64_t lm_tail_need(int64_t n) const;
     /// True when a layout for `chunk` is the fused one, whose MoE buffers carry a tail (see relayout).
     static bool tail_matters(int64_t chunk, bool src);
 

@@ -1780,7 +1780,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     const bool use_8c4 = tiles == 4 && split && !nm && np == 3 && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
-        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, np == 3);
         if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
             gdn_tc_scan_8c_kernel<4><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmemSplit<4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (tiles == 2 && split && !nm && np == 3) {
@@ -2926,16 +2926,41 @@ __global__ void moe_shared_init_kernel(const float* __restrict__ shared, const f
     if (i >= T * N) return;
     acc[i] = shared[i] * sigm(sg[i / N]);
 }
-// grid (n_u, ceil(N / 256)): one token of the group per block row, its rows summed in order
+// grid (n_u, 1), block (512): one token of the group per block, float4 vectorized for N=2048 (fallback scalar for other N)
 __global__ void moe_scatter_add_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ u_tok,
                                        const int32_t* __restrict__ u_off, const int32_t* __restrict__ u_rows,
                                        const float* __restrict__ u_w, float* __restrict__ acc) {
     const int64_t u = blockIdx.x;
-    const int64_t d = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
-    if (d >= N) return;
-    float s = 0.0f;
-    for (int32_t j = u_off[u]; j < u_off[u + 1]; ++j) s = fmaf(u_w[j], Dm[(int64_t) u_rows[j] * N + d], s);
-    acc[(int64_t) u_tok[u] * N + d] += s;
+    const int32_t j0 = u_off[u], j1 = u_off[u + 1];
+    if (j0 >= j1) return;
+    const int64_t tok = u_tok[u];
+    const int64_t d4 = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if constexpr ((N & 3) == 0) {
+        if (d4 >= N / 4) return;
+        float4* __restrict__ acc4 = reinterpret_cast<float4*>(acc + tok * N);
+        const float4 cur = acc4[d4];
+        if (j1 - j0 == 1) {
+            const float w = u_w[j0];
+            const float4 v = reinterpret_cast<const float4*>(Dm + (int64_t) u_rows[j0] * N)[d4];
+            acc4[d4] = make_float4(cur.x + fmaf(w, v.x, 0.0f), cur.y + fmaf(w, v.y, 0.0f), cur.z + fmaf(w, v.z, 0.0f), cur.w + fmaf(w, v.w, 0.0f));
+            return;
+        }
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+        for (int32_t j = j0; j < j1; ++j) {
+            const float w = u_w[j];
+            const float4 v = reinterpret_cast<const float4*>(Dm + (int64_t) u_rows[j] * N)[d4];
+            sx = fmaf(w, v.x, sx);
+            sy = fmaf(w, v.y, sy);
+            sz = fmaf(w, v.z, sz);
+            sw = fmaf(w, v.w, sw);
+        }
+        acc4[d4] = make_float4(cur.x + sx, cur.y + sy, cur.z + sz, cur.w + sw);
+    } else {
+        if (d4 >= N) return;
+        float s = 0.0f;
+        for (int32_t j = j0; j < j1; ++j) s = fmaf(u_w[j], Dm[(int64_t) u_rows[j] * N + d4], s);
+        acc[tok * N + d4] += s;
+    }
 }
 
 // ---------------------------------------------------------------- QSA helpers
@@ -3245,6 +3270,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               const float* __restrict__ w, float* __restrict__ mixed,
                                                               uint16_t* __restrict__ mixed16,
                                                               uint16_t* __restrict__ mixed_h,
+                                                              uint8_t* __restrict__ xa,
                                                               int64_t T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_cuda_kernel geometry");
@@ -3399,7 +3425,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 const int col = wn * 16 + s * 8 + (lane & 3) * 2;
                 const float v0 = smv[mt][h][s][0] / (float) HC;
                 const float v1 = smv[mt][h][s][1] / (float) HC;
-                if (mixed) {
+                if (mixed || xa) {
                     const int sw_f = (((col >> 2) ^ (r & 7)) << 2) | (col & 3);
                     *reinterpret_cast<float2*>(&sm.out.sF[r][sw_f]) = make_float2(v0, v1);
                 }
@@ -3442,6 +3468,31 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 if (mixed_h)
                     *reinterpret_cast<uint4*>(mixed_h + t * N + d0 + (q << 3)) =
                         *reinterpret_cast<const uint4*>(&sm.out.sO[1][r][sw_o]);
+            }
+        }
+    }
+    if (xa) {
+        const int sub = blockIdx.x & 1;
+        const int64_t blk64 = blockIdx.x >> 1;
+        const int64_t nblk_row = N / 64;
+        for (int r = warp; r < UC_BM; r += 8) {
+            const int64_t t = t0 + r;
+            if (t >= T) break;
+            const int sw_f = (((lane >> 2) ^ (r & 7)) << 2) | (lane & 3);
+            const float raw = sm.out.sF[r][sw_f];
+            const float v = isfinite(raw) ? raw : 0.0f;
+            float am = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            const int code = (am > 0.0f && isfinite(am)) ? max(-127, min(127, __float2int_rn(v * (127.0f / am)))) : 0;
+            uint8_t* out = xa + (t * nblk_row + blk64) * 80;
+            out[sub * 32 + lane] = (uint8_t) (int8_t) code;
+            int sum = code;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            if (lane == 0) {
+                *(float*) (out + 64 + 4 * sub) = isfinite(am) ? am / 127.0f : 0.0f;
+                *(float*) (out + 72 + 4 * sub) = (float) sum;
             }
         }
     }
@@ -3567,8 +3618,9 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
     check("gr_mix_r");
 }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, uint8_t* xa) {
 #if defined(__HIPCC__)
+    if (xa != nullptr || mixed == nullptr) return false;
     // per card (#4431): a gfx11 + gfx12 layer split asks this from both; a process-wide answer made by the first card launched the gfx11 kernel on the other
     static strata::core::PerDeviceFlag<> gfx11_dev;
     int dev = 0;
@@ -3604,7 +3656,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     });
     if (!ok) return false;
     gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, xa, T);
     check("gr_upmix");
     return true;
 #endif
@@ -4276,8 +4328,15 @@ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream) {
     if (n_u <= 0) return;
-    const dim3 grid((unsigned) n_u, (unsigned) ((N + 255) / 256));
-    moe_scatter_add_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
+    if constexpr ((N & 3) == 0) {
+        const int64_t n4 = N / 4;
+        const int threads = n4 <= 512 ? (int) ((n4 + 31) & ~31) : 256;
+        const dim3 grid((unsigned) n_u, (unsigned) ((n4 + threads - 1) / threads));
+        moe_scatter_add_kernel<<<grid, (unsigned) threads, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
+    } else {
+        const dim3 grid((unsigned) n_u, (unsigned) ((N + 255) / 256));
+        moe_scatter_add_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
+    }
     check("moe_scatter_add");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
