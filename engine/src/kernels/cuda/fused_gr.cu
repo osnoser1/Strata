@@ -6182,6 +6182,121 @@ __device__ __forceinline__ void gr_wide_up_tile_k256(
 }
 #endif
 
+// Fused Q8_0 up + HC mix + direct warp Q8_1 (BN_T = 8, T = 3..8):
+// - 8 warps = 4 streams (w_c=0..3) x 2 M-halves (w_h=0..1) x 1 T-tile (t_off=0): 100% active warps, single cp.async batch!
+// - Zero __threadfence, zero atomics, zero LDG.U16, zero u_buf DRAM round-trip.
+// - SMEM = 37,120 B (2 CTAs/SM on sm_86 = 74 KB <= 99 KB).
+__global__ void __launch_bounds__(256, 2) gr_wide_up_mix_q8_pdl_8_kernel(
+    const uint8_t* q8_up_, const WideGrQ81Block* lo_q8_, const float* xn_base_,
+    float* mixed_base_, WideGrQ81Block* q8_mixed_base_, int n_tok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (LR == 256 && HC == 4 && (N % 32) == 0) {
+        constexpr int BN_T = 8;
+        constexpr int NB_LR = 8;
+        constexpr size_t RBYTES_UP = 8u * 34u;   // 272 B = 17 x 16 B
+
+        const int tid = (int) threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int g = lane >> 2;
+        const int tig = lane & 3;
+        const int d0 = (int) blockIdx.x * 32;
+
+        __shared__ union {
+            alignas(16) uint8_t sw[128 * 272];   // 34,816 B: 4 streams x 32 cols x 272 B
+            float s_u[4][BN_T][33];              // 4,224 B <= 34,816 B
+        } u;
+        __shared__ alignas(16) int8_t sx_q[BN_T * 256];
+        __shared__ float sx_d[BN_T * 8];
+
+        constexpr int VECS = 128 * 17;           // 2,176 uint4s
+        for (int idx = tid; idx < VECS; idx += 256) {
+            const int row128 = idx / 17;
+            const int seg = idx - row128 * 17;
+            const int c = row128 >> 5;
+            const int col = row128 & 31;
+            const uint8_t* src = q8_up_ + ((size_t) c * N + (size_t) (d0 + col)) * RBYTES_UP + (size_t) seg * 16u;
+            cp_async16(u.sw + row128 * 272 + seg * 16, src);
+        }
+        cp_async_commit();
+        pdl_wait();
+        const WideGrQ81Block* STRATA_PDL_RESTRICT lo_q8 = lo_q8_;
+        const float* STRATA_PDL_RESTRICT xn_base = xn_base_;
+        float* STRATA_PDL_RESTRICT mixed_base = mixed_base_;
+        WideGrQ81Block* STRATA_PDL_RESTRICT q8_mixed_base = q8_mixed_base_;
+
+        if (tid < BN_T * NB_LR) {
+            const int ti = tid >> 3;
+            const int b = tid & 7;
+            if (ti < n_tok) {
+                const WideGrQ81Block& xb = lo_q8[(size_t) ti * NB_LR + b];
+                sx_d[tid] = __low2float(xb.ds);
+                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(xb.qs);
+                uint4* d4 = reinterpret_cast<uint4*>(sx_q + tid * 32);
+                d4[0] = make_uint4(s32[0], s32[1], s32[2], s32[3]);
+                d4[1] = make_uint4(s32[4], s32[5], s32[6], s32[7]);
+            } else {
+                sx_d[tid] = 0.0f;
+                uint4* d4 = reinterpret_cast<uint4*>(sx_q + tid * 32);
+                d4[0] = make_uint4(0u, 0u, 0u, 0u);
+                d4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        cp_async_wait0();
+        __syncthreads();
+
+        const int w_c = warp >> 1;               // 0..3
+        const int w_h = warp & 1;                // 0..1
+        const uint8_t* w0 = u.sw + (w_c * 32 + w_h * 16 + g) * 272;
+        const uint8_t* w1 = u.sw + (w_c * 32 + w_h * 16 + g + 8) * 272;
+
+        float acc[4];
+        gr_wide_up_tile_k256(w0, w1, sx_q, sx_d, 0, g, tig, acc);
+        __syncthreads();
+
+        const int col0 = w_h * 16 + g;
+        const int col1 = col0 + 8;
+        const int t0 = 2 * tig;
+        const int t1 = t0 + 1;
+        u.s_u[w_c][t0][col0] = acc[0];
+        u.s_u[w_c][t1][col0] = acc[1];
+        u.s_u[w_c][t0][col1] = acc[2];
+        u.s_u[w_c][t1][col1] = acc[3];
+        __syncthreads();
+
+        constexpr int NB_N = N / 32;
+        if (warp < n_tok) {
+            const float* xnp = xn_base + (size_t) warp * D + d0 + lane;
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                s = fmaf(xnp[(size_t) c * N], sigmoidf_(u.s_u[c][warp][lane]), s);
+            }
+            const float m = s / 4.0f;
+            mixed_base[(size_t) warp * N + d0 + lane] = m;
+            if (q8_mixed_base != nullptr) {
+                float amax = fabsf(m), sum = m;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                const float d = q8_1_finite(q81_div(amax, 127.0f));
+                const int8_t q = q8_1_quant(m, d, amax);
+                WideGrQ81Block& dst = q8_mixed_base[(size_t) warp * NB_N + (int) blockIdx.x];
+                dst.qs[lane] = q;
+                if (lane == 0) dst.ds = q8_1_ds(d, sum);
+            }
+        }
+        pdl_trigger();
+    }
+#else
+    (void) q8_up_; (void) lo_q8_; (void) xn_base_; (void) mixed_base_; (void) q8_mixed_base_; (void) n_tok;
+#if defined(__CUDA_ARCH__)
+    __trap();
+#endif
+#endif
+}
+
 // Fused Q8_0 up + HC mix + direct warp Q8_1 (BN_T = 16, T = 9..32):
 // - 8 warps = 2 streams (w_c=0..1) x 2 M-halves (w_h=0..1) x 2 T-tiles (w_t=0..1) -> 0-ULP bit-exact b=0..7 order!
 // - SMEM = 22,016 B user (+1 KiB sys = 23,040 B <= 32 KiB carveout, 0 SMEM bucket cliffs, 4 CTAs/SM!).
@@ -6506,7 +6621,12 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
         const char* v = std::getenv("STRATA_HC_WIDE");
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
     }();
-    if (env == 0 || n_tok <= kFusedGrMaxT || n_tok > 64) return false;
+#if STRATA_VERIFY_MAX_T >= 16
+    const int min_wide_t = (hc_wide_fused_mode() >= 3) ? 2 : kFusedGrMaxT;
+#else
+    const int min_wide_t = kFusedGrMaxT;
+#endif
+    if (env == 0 || n_tok <= min_wide_t || n_tok > 64) return false;
     if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr ||
         (D % 32) != 0 || (LR % 32) != 0 || (N % 256) != 0 || !dense_i8_tc_supported() || !dense_i8_tc_type_ok(8)) return false;
     const bool apply = a[0].apply;
@@ -6574,7 +6694,10 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
             // folded inject split (ceil(n_tok/16) CTAs/ks -> 160 CTAs = 1 wave at T=64, max 2 tokens/warp!).
             const int inj_ctas = has_inj ? ((n_tok + 15) / 16) : 0;
             const dim3 gd((unsigned) (LR / 16 + inj_ctas), (unsigned) kWideDownKS, 1u);
-            if (n_tok <= 16)
+            if (n_tok <= 8)
+                launch_pdl(gr_wide_down_inj_q8_pdl_kernel<8, 1, 1, 8>, gd, dim3(256), 0, st,
+                           a[0].q8_down, q8_inj_p, bf_inj_p, xn_scratch, xn_q8, scr.down_part, n_tok);
+            else if (n_tok <= 16)
                 launch_pdl(gr_wide_down_inj_q8_pdl_kernel<8, 1, 2, 8>, gd, dim3(256), 0, st,
                            a[0].q8_down, q8_inj_p, bf_inj_p, xn_scratch, xn_q8, scr.down_part, n_tok);
             else if (n_tok <= 24)
@@ -6590,9 +6713,13 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
                        a[0].lo, scr.down_part, n_tok, lo_q8, has_inj ? a[0].inject_out : nullptr);
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
             auto* q8_dst = want_q8 ? reinterpret_cast<WideGrQ81Block*>(a[0].q8_mixed) : nullptr;
-            // T<=16 & T>32: double-buffered up_mix_32 (beat up_mix_16 at T=12/16 by -0.09/-0.02 ms in #376);
-            // T=17..32: up_mix_16 (128 CTAs = 1 wave) unless fused_mode==2 forces up_mix_32.
-            if (n_tok > 16 && n_tok <= 32 && fused_mode != 2) {
+            // T<=8 (fused_mode>=3): up_mix_8 (4 streams x 2 halves, 100% active warps, zero fences).
+            // T=9..16 (fused_mode>=3 or fused_mode==4): up_mix_16 (100% active warps, 4 CTAs/SM) vs up_mix_32 (fused_mode==1/2).
+            if (n_tok <= 8) {
+                const dim3 gu((unsigned) (N / 32), 1u);
+                launch_pdl(gr_wide_up_mix_q8_pdl_8_kernel, gu, dim3(256), 0, st,
+                           a[0].q8_up, lo_q8, xn_scratch, a[0].mixed, q8_dst, n_tok);
+            } else if ((n_tok <= 16 && (fused_mode == 3 || fused_mode == 4)) || (n_tok > 16 && n_tok <= 32 && fused_mode != 2)) {
                 const dim3 gu((unsigned) (N / 32), (unsigned) ((n_tok + 15) / 16));
                 launch_pdl(gr_wide_up_mix_q8_pdl_16_kernel, gu, dim3(256), 0, st,
                            a[0].q8_up, lo_q8, xn_scratch, a[0].mixed, q8_dst, n_tok);

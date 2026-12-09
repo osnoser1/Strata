@@ -689,6 +689,38 @@ __global__ void f32_to_f16_pooled_kernel(const float4* __restrict__ src, uint2* 
     dst[i] = make_uint2(p0, p1);
 }
 
+struct SmemTcV2F16Pipe {
+    uint32_t sK[2][TCF4_NB][64];              // 16 KB: double-buffered 32 x 128 FP16 (XOR-swizzled)
+    uint16_t red[IDX_HEADS][TCF4_QT][40];     // 20 KB: 4 heads x 64 queries x 32 blocks (stride 40)
+};                                            // 36 KB total -> 2 CTAs/SM on sm_86 (72 KB <= 99 KB)
+
+struct SmemTcV2F16Q16 {
+    uint32_t sK[TCF4_NB][64];                 // 8 KB: 32 x 128 FP16
+    uint16_t red[IDX_HEADS][16][40];          // 5 KB: 4 heads x 16 queries x 32 blocks
+};                                            // 13 KB total -> 6 CTAs/SM on sm_86
+
+__device__ __forceinline__ void cp_async16_qsa(void* smem_dst, const void* gmem_src) {
+#if STRATA_SEL_SM80
+    unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(dst), "l"(gmem_src) : "memory");
+#else
+    (void) smem_dst; (void) gmem_src;
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit_qsa() {
+#if STRATA_SEL_SM80
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait_qsa() {
+#if STRATA_SEL_SM80
+    asm volatile("cp.async.wait_group %0;\n" : : "n"(N) : "memory");
+#endif
+}
+
 template <bool USE_POOLED16>
 __global__ void __launch_bounds__(256, 2)
 block_scores_tc_v2_f16out_kernel(const float* __restrict__ pooled, const uint16_t* __restrict__ pooled16,
@@ -698,7 +730,7 @@ block_scores_tc_v2_f16out_kernel(const float* __restrict__ pooled, const uint16_
     (void) pooled; (void) pooled16; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out16;
     __trap();
 #else
-    __shared__ __align__(16) SmemTcV2F16Acc U;
+    __shared__ __align__(16) SmemTcV2F16Pipe S;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, qh = warp >> 2, h = warp & 3;
     const int gid = lane >> 2, tig = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.x * TCF4_QT;
@@ -733,31 +765,53 @@ block_scores_tc_v2_f16out_kernel(const float* __restrict__ pooled, const uint16_
         }
     }
 
-    const __half2 hzero = __float2half2_rn(0.0f);
-    for (int it = 0; it < TCF4_ITER; ++it) {
-        const int64_t b0 = ((int64_t) blockIdx.y * TCF4_ITER + it) * TCF4_NB;
-        if (b0 >= reach || b0 >= hi_nbid) break;
-        __syncthreads();
+    auto load_tile = [&](int stage, int64_t tb0) {
         if constexpr (USE_POOLED16) {
 #pragma unroll
             for (int i = t; i < TCF4_NB * (IDX_DIM / 8); i += 256) {
-                const int r = i >> 4, c8 = i & 15;   // 16 uint4s per 128-half row
-                uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                if (b0 + r < b_lim) v = reinterpret_cast<const uint4*>(pooled16 + (b0 + r) * IDX_DIM)[c8];
+                const int r = i >> 4, c8 = i & 15;
                 const int swz = (r & 7) << 2;
-                *reinterpret_cast<uint2*>(&U.sK[r][(4 * c8 + 0) ^ swz]) = make_uint2(v.x, v.y);
-                *reinterpret_cast<uint2*>(&U.sK[r][(4 * c8 + 2) ^ swz]) = make_uint2(v.z, v.w);
+                void* dst = &S.sK[stage][r][(4 * c8) ^ swz];
+                if (tb0 + r < b_lim) {
+                    cp_async16_qsa(dst, pooled16 + (tb0 + r) * IDX_DIM + c8 * 8);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
+            cp_async_commit_qsa();
         } else {
 #pragma unroll
             for (int i = t; i < TCF4_NB * (IDX_DIM / 4); i += 256) {
                 const int r = i >> 5, c = i & 31;
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+                if (tb0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (tb0 + r) * IDX_DIM)[c];
                 const uint32_t p0 = pack_f16x2<false>(v.x, v.y);
                 const uint32_t p1 = pack_f16x2<false>(v.z, v.w);
                 const int col_swz = (2 * c) ^ ((r & 7) << 2);
-                *reinterpret_cast<uint2*>(&U.sK[r][col_swz]) = make_uint2(p0, p1);
+                *reinterpret_cast<uint2*>(&S.sK[stage][r][col_swz]) = make_uint2(p0, p1);
+            }
+        }
+    };
+
+    const __half2 hzero = __float2half2_rn(0.0f);
+    int n_iters = 0;
+    for (int it = 0; it < TCF4_ITER; ++it) {
+        const int64_t b0 = ((int64_t) blockIdx.y * TCF4_ITER + it) * TCF4_NB;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        ++n_iters;
+    }
+    if (n_iters == 0) return;
+
+    load_tile(0, b_first);
+    for (int it = 0; it < n_iters; ++it) {
+        const int stage = it & 1;
+        const int64_t b0 = b_first + (int64_t) it * TCF4_NB;
+        if constexpr (USE_POOLED16) {
+            if (it + 1 < n_iters) {
+                load_tile(stage ^ 1, b0 + TCF4_NB);
+                cp_async_wait_qsa<1>();
+            } else {
+                cp_async_wait_qsa<0>();
             }
         }
         __syncthreads();
@@ -774,13 +828,12 @@ block_scores_tc_v2_f16out_kernel(const float* __restrict__ pooled, const uint16_
             const int c1 = (8 * s + 4 + tig) ^ swz;
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
-                const uint32_t* kr = &U.sK[n * 8 + gid][0];
+                const uint32_t* kr = &S.sK[stage][n * 8 + gid][0];
                 const uint32_t k0 = kr[c0], k1 = kr[c1];
                 mma_f16_k16_f16acc(acc0[n], aq[0][s][0], aq[0][s][1], aq[0][s][2], aq[0][s][3], k0, k1);
                 mma_f16_k16_f16acc(acc1[n], aq[1][s][0], aq[1][s][1], aq[1][s][2], aq[1][s][3], k0, k1);
             }
         }
-        __syncthreads();
         auto relu_h2 = [&](uint32_t x) -> uint32_t {
             __half2 h2;
             memcpy(&h2, &x, sizeof(h2));
@@ -792,21 +845,150 @@ block_scores_tc_v2_f16out_kernel(const float* __restrict__ pooled, const uint16_
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const int c = n * 8 + 2 * tig;
-            *reinterpret_cast<uint32_t*>(&U.red[h][q_off + gid][c])      = relu_h2(acc0[n][0]);
-            *reinterpret_cast<uint32_t*>(&U.red[h][q_off + gid + 8][c])  = relu_h2(acc0[n][1]);
-            *reinterpret_cast<uint32_t*>(&U.red[h][q_off + 16 + gid][c]) = relu_h2(acc1[n][0]);
-            *reinterpret_cast<uint32_t*>(&U.red[h][q_off + 24 + gid][c]) = relu_h2(acc1[n][1]);
+            *reinterpret_cast<uint32_t*>(&S.red[h][q_off + gid][c])      = relu_h2(acc0[n][0]);
+            *reinterpret_cast<uint32_t*>(&S.red[h][q_off + gid + 8][c])  = relu_h2(acc0[n][1]);
+            *reinterpret_cast<uint32_t*>(&S.red[h][q_off + 16 + gid][c]) = relu_h2(acc1[n][0]);
+            *reinterpret_cast<uint32_t*>(&S.red[h][q_off + 24 + gid][c]) = relu_h2(acc1[n][1]);
         }
         __syncthreads();
-        for (int e = t; e < TCF4_QT * TCF4_NB; e += 256) {
-            const int r = e >> 5, c = e & 31;
+        if constexpr (!USE_POOLED16) {
+            if (it + 1 < n_iters) load_tile(stage ^ 1, b0 + TCF4_NB);
+        }
+        for (int e = t; e < TCF4_QT * (TCF4_NB / 2); e += 256) {
+            const int r = e >> 4, c2 = (e & 15) << 1;
             const int nbid_r = (r < 32) ? __shfl_sync(0xffffffffu, nbid0, r) : __shfl_sync(0xffffffffu, nbid1, r - 32);
-            const int64_t qi = q0 + r, b = b0 + c;
+            const int64_t qi = q0 + r, b = b0 + c2;
             if (qi >= nq || b >= nbid_r || b >= max_blocks) continue;
-            float score = 0.0f;
+            float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
-            for (int h2 = 0; h2 < IDX_HEADS; ++h2) score += __half2float(__ushort_as_half(U.red[h2][r][c]));
-            out16[qi * max_blocks + b] = __half_as_ushort(__float2half_rn(score));
+            for (int h2 = 0; h2 < IDX_HEADS; ++h2) {
+                const uint32_t p = *reinterpret_cast<const uint32_t*>(&S.red[h2][r][c2]);
+                __half2 hv;
+                memcpy(&hv, &p, sizeof(hv));
+                const float2 fv = __half22float2(hv);
+                s0 += fv.x;
+                s1 += fv.y;
+            }
+            if (b + 1 < nbid_r && b + 1 < max_blocks && (((qi * max_blocks + b) & 1ll) == 0)) {
+                *reinterpret_cast<uint32_t*>(&out16[qi * max_blocks + b]) = pack_f16x2<false>(s0, s1);
+            } else {
+                out16[qi * max_blocks + b] = __half_as_ushort(__float2half_rn(s0));
+                if (b + 1 < nbid_r && b + 1 < max_blocks)
+                    out16[qi * max_blocks + b + 1] = __half_as_ushort(__float2half_rn(s1));
+            }
+        }
+    }
+#endif
+}
+
+constexpr int TCFQ16_ITER = 4;
+
+__global__ void __launch_bounds__(128, 4)
+block_scores_tc_v2_f16out_q16_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
+                                     const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks,
+                                     int64_t reach, uint16_t* __restrict__ out16) {
+#if !STRATA_SEL_SM80
+    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out16;
+    __trap();
+#else
+    __shared__ __align__(16) SmemTcV2F16Q16 S;
+    const int t = threadIdx.x, lane = t & 31, h = t >> 5;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.x * 16;
+    const int64_t b_first = (int64_t) blockIdx.y * TCFQ16_ITER * TCF4_NB;
+    const int my_nbid = (lane < 16 && q0 + lane < nq) ? steps[(q0 + lane) * kStepCount + kStepNBid] : 0;
+    int hi_nbid = my_nbid;
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) hi_nbid = max(hi_nbid, __shfl_xor_sync(0xffffffffu, hi_nbid, o));
+    hi_nbid = __shfl_sync(0xffffffffu, hi_nbid, 0);
+    if (b_first >= reach || b_first >= hi_nbid) return;
+    const int64_t b_lim = (int64_t) hi_nbid < max_blocks ? (int64_t) hi_nbid : max_blocks;
+
+    uint32_t aq[8][4];
+    const int64_t row_a = q0 + gid;
+    const int64_t row_b = row_a + 8;
+    const bool ra = row_a < nq, rb = row_b < nq;
+    const float2* qa2 = reinterpret_cast<const float2*>(q_idx + (ra ? row_a : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM);
+    const float2* qb2 = reinterpret_cast<const float2*>(q_idx + (rb ? row_b : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM);
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const float2 va0 = ra ? qa2[8 * s + tig]     : make_float2(0.f, 0.f);
+        const float2 vb0 = rb ? qb2[8 * s + tig]     : make_float2(0.f, 0.f);
+        const float2 va1 = ra ? qa2[8 * s + 4 + tig] : make_float2(0.f, 0.f);
+        const float2 vb1 = rb ? qb2[8 * s + 4 + tig] : make_float2(0.f, 0.f);
+        aq[s][0] = pack_f16x2<false>(va0.x, va0.y);
+        aq[s][1] = pack_f16x2<false>(vb0.x, vb0.y);
+        aq[s][2] = pack_f16x2<false>(va1.x, va1.y);
+        aq[s][3] = pack_f16x2<false>(vb1.x, vb1.y);
+    }
+
+    const __half2 hzero = __float2half2_rn(0.0f);
+    for (int it = 0; it < TCFQ16_ITER; ++it) {
+        const int64_t b0 = b_first + (int64_t) it * TCF4_NB;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        if (it > 0) __syncthreads();
+#pragma unroll
+        for (int i = t; i < TCF4_NB * (IDX_DIM / 4); i += 128) {
+            const int r = i >> 5, c = i & 31;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+            const uint32_t p0 = pack_f16x2<false>(v.x, v.y);
+            const uint32_t p1 = pack_f16x2<false>(v.z, v.w);
+            const int col_swz = (2 * c) ^ ((r & 7) << 2);
+            *reinterpret_cast<uint2*>(&S.sK[r][col_swz]) = make_uint2(p0, p1);
+        }
+        __syncthreads();
+        uint32_t acc0[4][2];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) { acc0[n][0] = 0u; acc0[n][1] = 0u; }
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int swz = gid << 2;
+            const int c0 = (8 * s + tig) ^ swz;
+            const int c1 = (8 * s + 4 + tig) ^ swz;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const uint32_t* kr = &S.sK[n * 8 + gid][0];
+                mma_f16_k16_f16acc(acc0[n], aq[s][0], aq[s][1], aq[s][2], aq[s][3], kr[c0], kr[c1]);
+            }
+        }
+        auto relu_h2 = [&](uint32_t x) -> uint32_t {
+            __half2 h2;
+            memcpy(&h2, &x, sizeof(h2));
+            h2 = __hmax2(h2, hzero);
+            uint32_t r;
+            memcpy(&r, &h2, sizeof(r));
+            return r;
+        };
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int c = n * 8 + 2 * tig;
+            *reinterpret_cast<uint32_t*>(&S.red[h][gid][c])     = relu_h2(acc0[n][0]);
+            *reinterpret_cast<uint32_t*>(&S.red[h][gid + 8][c]) = relu_h2(acc0[n][1]);
+        }
+        __syncthreads();
+        for (int e = t; e < 16 * (TCF4_NB / 2); e += 128) {
+            const int r = e >> 4, c2 = (e & 15) << 1;
+            const int nbid_r = __shfl_sync(0xffffffffu, my_nbid, r);
+            const int64_t qi = q0 + r, b = b0 + c2;
+            if (qi >= nq || b >= nbid_r || b >= max_blocks) continue;
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (int h2 = 0; h2 < IDX_HEADS; ++h2) {
+                const uint32_t p = *reinterpret_cast<const uint32_t*>(&S.red[h2][r][c2]);
+                __half2 hv;
+                memcpy(&hv, &p, sizeof(hv));
+                const float2 fv = __half22float2(hv);
+                s0 += fv.x;
+                s1 += fv.y;
+            }
+            if (b + 1 < nbid_r && b + 1 < max_blocks && (((qi * max_blocks + b) & 1ll) == 0)) {
+                *reinterpret_cast<uint32_t*>(&out16[qi * max_blocks + b]) = pack_f16x2<false>(s0, s1);
+            } else {
+                out16[qi * max_blocks + b] = __half_as_ushort(__float2half_rn(s0));
+                if (b + 1 < nbid_r && b + 1 < max_blocks)
+                    out16[qi * max_blocks + b + 1] = __half_as_ushort(__float2half_rn(s1));
+            }
         }
     }
 #endif
@@ -3828,7 +4010,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     static const int f16_env = [] {
         const char* v = std::getenv("STRATA_SELECT_F16");
         if (v == nullptr || v[0] == '\0') return -1;
-        return v[0] == '1' ? 1 : (v[0] == '2' ? 2 : (v[0] == '3' ? 3 : (v[0] == '4' ? 4 : 0)));
+        return v[0] == '1' ? 1 : (v[0] == '2' ? 2 : (v[0] == '3' ? 3 : ((v[0] == '4' || v[0] == '5') ? 4 : 0)));
     }();
     // REVIEW-NV B2b: the Ozaki 3xFP16 scorer (=3) rounds differently from the TF32 scorers (and turns |q| or |k| >= 65520 into NaN in the
     // ordering), so it is opt-in on every card, as =1 / =2 are: STRATA_SELECT_F16=3.  Unset: 0.
@@ -4687,7 +4869,64 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_f16_kernel(const uint1
     const uint32_t lb = prefix;
     if (t == 0) { s_cnt = 0; s_cells = 0; }
     __syncthreads();
-    for (int64_t b = t; b < nb; b += TK_T) {
+    const int lane = t & 31;
+    const bool aligned16 = ((((uintptr_t) sc) & 15u) == 0);
+    const int64_t nb8 = aligned16 ? (nb & ~7ll) : 0;
+    const int64_t nvec = nb8 >> 3;
+    const int64_t nvec_full = (nvec + 31) & ~31ll;
+    const uint4* sc4 = reinterpret_cast<const uint4*>(sc);
+    for (int64_t vi = t; vi < nvec_full; vi += TK_T) {
+        int loc_n = 0, loc_c = 0;
+        uint16_t lk[8];
+        int32_t li[8];
+        if (vi < nvec) {
+            const uint4 v = sc4[vi];
+            const int64_t b0 = vi << 3;
+            uint16_t ks[8];
+            ks[0] = order_key_f16((uint16_t) (v.x & 0xffffu));
+            ks[1] = order_key_f16((uint16_t) (v.x >> 16));
+            ks[2] = order_key_f16((uint16_t) (v.y & 0xffffu));
+            ks[3] = order_key_f16((uint16_t) (v.y >> 16));
+            ks[4] = order_key_f16((uint16_t) (v.z & 0xffffu));
+            ks[5] = order_key_f16((uint16_t) (v.z >> 16));
+            ks[6] = order_key_f16((uint16_t) (v.w & 0xffffu));
+            ks[7] = order_key_f16((uint16_t) (v.w >> 16));
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                if ((uint32_t) ks[u] >= lb) {
+                    const int w = weight(b0 + u);
+                    if (w > 0) {
+                        lk[loc_n] = ks[u];
+                        li[loc_n] = (int32_t) (b0 + u);
+                        ++loc_n;
+                        loc_c += w;
+                    }
+                }
+            }
+        }
+        int w_off = loc_n, w_tot = loc_n, wc_tot = loc_c;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up_n = __shfl_up_sync(0xffffffffu, w_off, d);
+            if (lane >= d) w_off += up_n;
+            wc_tot += __shfl_xor_sync(0xffffffffu, wc_tot, d);
+        }
+        w_tot = __shfl_sync(0xffffffffu, w_off, 31);
+        w_off -= loc_n;
+        int base = 0;
+        if (w_tot > 0) {
+            if (lane == 0) {
+                base = atomicAdd(&s_cnt, w_tot);
+                atomicAdd(&s_cells, wc_tot);
+            }
+            base = __shfl_sync(0xffffffffu, base, 0);
+            for (int u = 0; u < loc_n; ++u) {
+                const int pos = base + w_off + u;
+                if (pos < TS_CAP) { s_key[pos] = lk[u]; s_idx[pos] = li[u]; }
+            }
+        }
+    }
+    for (int64_t b = nb8 + t; b < nb; b += TK_T) {
         const int w = weight(b);
         if (w == 0) continue;
         const uint16_t k = order_key_f16(sc[b]);
@@ -4801,11 +5040,12 @@ bool qsa_select_f16_enabled() {
 bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                         int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s,
                         uint16_t* scores_f16, int32_t* ids, void* stream, int64_t active_blocks,
-                        uint16_t* pooled_f16_buf, int64_t pooled_f16_convert_blocks) {
+                        uint16_t* pooled_f16_buf, int64_t pooled_f16_convert_blocks,
+                        int64_t pooled_f16_start_block) {
 #if defined(__HIPCC__)
     (void) pooled; (void) dead; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) cap;
     (void) s; (void) scores_f16; (void) ids; (void) stream; (void) active_blocks;
-    (void) pooled_f16_buf; (void) pooled_f16_convert_blocks;
+    (void) pooled_f16_buf; (void) pooled_f16_convert_blocks; (void) pooled_f16_start_block;
     return false;
 #else
     if (!qsa_select_f16_enabled() || nq <= 0 || nq > TS_MAXQ || max_blocks <= 0) return false;
@@ -4837,10 +5077,13 @@ bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_i
         carved[dev].store(true, std::memory_order_release);
     }
     const bool use_p16 = pooled_f16_buf != nullptr && (((uintptr_t) pooled_f16_buf & 15u) == 0);
-    if (use_p16 && pooled_f16_convert_blocks > 0) {
-        const int64_t n4 = pooled_f16_convert_blocks * (IDX_DIM / 4);
+    if (use_p16 && pooled_f16_convert_blocks > pooled_f16_start_block) {
+        const int64_t s0 = pooled_f16_start_block > 0 ? pooled_f16_start_block : 0;
+        const int64_t nblk = pooled_f16_convert_blocks - s0;
+        const int64_t n4 = nblk * (IDX_DIM / 4);
         f32_to_f16_pooled_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, cs>>>(
-            reinterpret_cast<const float4*>(pooled), reinterpret_cast<uint2*>(pooled_f16_buf), n4);
+            reinterpret_cast<const float4*>(pooled + s0 * IDX_DIM),
+            reinterpret_cast<uint2*>(pooled_f16_buf + s0 * IDX_DIM), n4);
     }
     const dim3 grid((unsigned) ((nq + TCF4_QT - 1) / TCF4_QT), (unsigned) btiles_f16);
     if (use_p16) {
@@ -4859,6 +5102,62 @@ bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_i
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_select_f16_run: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+#endif
+}
+
+bool qsa_verify_select_f16_enabled() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_VERIFY_SELECT_F16");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+#endif
+}
+
+bool qsa_select_f16_decode(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                           int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s,
+                           uint16_t* scores_f16, int32_t* ids, void* stream) {
+#if defined(__HIPCC__)
+    (void) pooled; (void) dead; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) cap;
+    (void) s; (void) scores_f16; (void) ids; (void) stream;
+    return false;
+#else
+    if (!qsa_verify_select_f16_enabled() || nq <= 0 || nq > TS_MAXQ || max_blocks <= 0) return false;
+    if (s.idx_n_head != IDX_HEADS || s.idx_dim != IDX_DIM || s.idx_block != R ||
+        cap < qsa_selection_width(kTopkMaxCells, s)) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    static std::atomic<int> sm80_ok[64];
+    int ok = sm80_ok[dev].load(std::memory_order_acquire);
+    if (ok == 0) {
+        cudaFuncAttributes fa{};
+        const bool is80 = cudaFuncGetAttributes(&fa, block_scores_tc_v2_f16out_q16_kernel) == cudaSuccess &&
+                          fa.binaryVersion >= 80;
+        cudaGetLastError();
+        ok = is80 ? 1 : -1;
+        sm80_ok[dev].store(ok, std::memory_order_release);
+    }
+    if (ok <= 0) return false;
+    const int64_t per = (int64_t) TCF4_NB * TCFQ16_ITER;
+    const int64_t btiles = (max_blocks + per - 1) / per;
+    if (btiles > 65535 || (nq + 15) / 16 > 65535) return false;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const dim3 grid((unsigned) ((nq + 15) / 16), (unsigned) btiles);
+    block_scores_tc_v2_f16out_q16_kernel<<<grid, 128, 0, cs>>>(
+        pooled, q_idx, steps, nq, max_blocks, max_blocks, scores_f16);
+    block_scores_tail_f16_kernel<<<(unsigned) nq, 32, 0, cs>>>(dead, q_idx, steps, max_blocks, scores_f16);
+    if (max_blocks > 12288) {
+        block_topk_sample_f16_kernel<<<(unsigned) nq, TK_T, 0, cs>>>(scores_f16, steps, max_blocks, cap, ids);
+        block_topk_wide_f16_kernel<true><<<(unsigned) nq, TK_T, 0, cs>>>(scores_f16, steps, max_blocks, cap, ids);
+    } else {
+        block_topk_wide_f16_kernel<false><<<(unsigned) nq, TK_T, 0, cs>>>(scores_f16, steps, max_blocks, cap, ids);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_select_f16_decode: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
 #endif
 }

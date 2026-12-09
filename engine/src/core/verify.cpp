@@ -2860,10 +2860,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
-                        qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
-                                              max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
-                        qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
-                                            cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
+                        if (!qsa_select_f16_decode(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
+                                                   step_ + tb * kStepCount, n, max_blocks_, cap_, s,
+                                                   reinterpret_cast<uint16_t*>(scores_ + (size_t) tb * max_blocks_),
+                                                   sel_ + (size_t) tb * cap_, ns)) {
+                            qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
+                                                  max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
+                            qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
+                                                cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
+                        }
 #if !defined(STRATA_GPU_METAL)
                         if (tree_rec_)
                             qsa_tree_append_ancestors(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,

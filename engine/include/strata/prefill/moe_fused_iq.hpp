@@ -77,4 +77,8 @@ int staged_blob_fallbacks();
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream);
 
+/// Opt-in (STRATA_PF_LM_FUSE_DOWN_ACC=1): when row_w != nullptr, experts_native's down epilogue accumulates
+/// directly into `dm` (treated as `acc[tok * N]`) via coalesced FP32 atomicAdd using `src[row]` and `row_w[row]`.
+void set_direct_acc(const float* row_w);
+
 }  // namespace strata::prefill::fused

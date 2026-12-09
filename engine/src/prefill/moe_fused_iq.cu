@@ -1027,7 +1027,8 @@ constexpr int kDownEpBytes = 1152;
 template <int WW, int NB, bool HAS_SCALE>
 __device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ smem_base, float* __restrict__ dm,
                                                         const float (&acc)[4][NB][4], int row0, int nrows, int rbase,
-                                                        float scale) {
+                                                        float scale, const int32_t* __restrict__ acc_tok = nullptr,
+                                                        const float* __restrict__ acc_w = nullptr) {
     static_assert((kMoeEmbd & 7) == 0, "down_epilogue_coalesced requires kMoeEmbd % 8 == 0");
     const int ep_tid = threadIdx.x;
     const int ep_lane = ep_tid & 31;
@@ -1056,14 +1057,27 @@ __device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ sm
                     }
                 }
                 __syncwarp();
-                const int col = col_base + 32 * p + 4 * c_lane;
+                if (acc_w != nullptr) {
+                    const int col0 = col_base + 32 * p + ep_lane;
 #pragma unroll
-                for (int rh = 0; rh < 2; ++rh) {
-                    const int lr = r_off + 4 * rh;
-                    const int r = ep_nb0 + 8 * n + lr;
-                    if (r < nrows) {
-                        const float4 v4 = *reinterpret_cast<const float4*>(ep32 + lr * 36 + 4 * c_lane);
-                        *reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * kMoeEmbd + col) = v4;
+                    for (int lr = 0; lr < 8; ++lr) {
+                        const int r = ep_nb0 + 8 * n + lr;
+                        if (r < nrows) {
+                            const int tok = acc_tok[row0 + r];
+                            const float we = acc_w[row0 + r];
+                            atomicAdd(dm + (size_t) tok * kMoeEmbd + col0, we * ep32[lr * 36 + ep_lane]);
+                        }
+                    }
+                } else {
+                    const int col = col_base + 32 * p + 4 * c_lane;
+#pragma unroll
+                    for (int rh = 0; rh < 2; ++rh) {
+                        const int lr = r_off + 4 * rh;
+                        const int r = ep_nb0 + 8 * n + lr;
+                        if (r < nrows) {
+                            const float4 v4 = *reinterpret_cast<const float4*>(ep32 + lr * 36 + 4 * c_lane);
+                            *reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * kMoeEmbd + col) = v4;
+                        }
                     }
                 }
                 __syncwarp();
@@ -1077,7 +1091,8 @@ template <int NT> using BatchOf = std::conditional_t<NT == THREADS, Batch, WideB
 template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
-              const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+              const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm,
+              const float* __restrict__ acc_w = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int TR = tile_rows(WW, NT), WR = weight_rows(WW);
     static_assert(2 * WR <= NT, "every decode unit is a thread of the block");
@@ -1332,7 +1347,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         __syncthreads();                                          // srow
         // the rows past the item's end are not loaded: a warp entirely past it skips the products, and the columns
         // of a partial one are never written (no reduction mixes columns)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         auto load_act = [&](int s, int slot) {
             uint8_t* st = stages + slot * ACT_STAGE;
             for (int c = tid; c < TR * 5; c += NT) {
@@ -1379,7 +1394,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         };
 #pragma unroll
         for (int s = 0; s < AST - 1; ++s) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if (s < NS) load_act(s, s);
 #else
             if (s < NS) load_act(s);
@@ -1413,7 +1428,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             for (int n = 0; n < 2; ++n)
 #pragma unroll
                 for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         static_assert(AST == 2 || AST == 3 || AST == 4, "AST ring depth");
         int cur_slot = 0;
         for (int s = 0; s < NS; ++s) {
@@ -1761,7 +1776,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) 2 * WT_BYTES,
                           "down epilogue warp staging must fit inside wt double-buffer");
             const float scale = (WT == T_NVFP4) ? t_down : 1.0f;
-            down_epilogue_coalesced<WW, 2, WT == T_NVFP4>(smem, dm, acc, row0, nrows, rbase, scale);
+            down_epilogue_coalesced<WW, 2, WT == T_NVFP4>(smem, dm, acc, row0, nrows, rbase, scale, src, acc_w);
 #endif
         } else {
 #pragma unroll
@@ -4052,13 +4067,16 @@ int t75_ww(const DevInfo& d, const NativeGeom& g, int ww) {
 #if defined(__HIPCC__)
 int host_astages() { return ASTAGES; }   // (#2145 defines it for CUDA above; HIP keeps the one depth)
 #endif
+static thread_local const float* g_direct_acc_w = nullptr;
+
 template <int T, bool GU>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
             const int32_t* src, void* out, float* dm, cudaStream_t s) {
     const uint8_t* a = (const uint8_t*) act;
     uint8_t* o = (uint8_t*) out;
-    if (ww == 4) native_kernel<T, GU, 4><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
-    else native_kernel<T, GU, 2><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
+    const float* aw = GU ? nullptr : g_direct_acc_w;
+    if (ww == 4) native_kernel<T, GU, 4><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm, aw);
+    else native_kernel<T, GU, 2><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm, aw);
 }
 // the NT = 256 kernels (WW 2), their F16 form (STRATA_PF_FUSED_F16) or the warp-specialized kernel (ws:
 // STRATA_PF_FUSED_WS)
@@ -4958,4 +4976,5 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     ck(cudaGetLastError(), "experts_native (NT = 256)");
 }
 #endif
+void set_direct_acc(const float* row_w) { g_direct_acc_w = row_w; }
 }  // namespace strata::prefill::fused

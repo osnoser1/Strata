@@ -5900,12 +5900,36 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs);
 #endif
-                    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-                        const int64_t nb = std::min(m.sel_batch, T - t0);
+                    static const bool old_sel_run = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                    const bool sel_f16_5_run = strata::kernels::qsa_select_f16_enabled() && !old_sel_run;
+                    const int64_t sel_step_run = sel_f16_5_run ? (m.sel_batch * 2) : m.sel_batch;
+                    uint16_t* pooled16_run = nullptr;
+                    int64_t pooled16_conv_run = 0;
+                    if (sel_f16_5_run && m.attn != nullptr && T > 0) {
+                        const int64_t max_act = std::min<int64_t>(
+                            m.max_blocks,
+                            (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
+                                                             strata::kernels::kStepNBid)] + 1);
+                        const int64_t need16 = max_act * s.idx_dim;
+                        if (need16 > 0 && (uint64_t) need16 * 2u <= (uint64_t) m.T * ZV * sizeof(float)) {
+                            pooled16_run = reinterpret_cast<uint16_t*>(m.attn);
+                            pooled16_conv_run = max_act;
+                        }
+                    }
+                    for (int64_t t0 = 0; t0 < T; t0 += sel_step_run) {
+                        const int64_t nb = std::min(sel_step_run, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;
+                        if (sel_f16_5_run &&
+                            strata::kernels::qsa_select_f16_run(
+                                st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, m.cap, s,
+                                reinterpret_cast<uint16_t*>(m.sel_scores), m.sel_ids + t0 * m.cap, m.cs, active,
+                                pooled16_run, pooled16_conv_run, 0)) {
+                            pooled16_conv_run = 0;
+                            continue;
+                        }
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                         // STRATA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
@@ -9710,6 +9734,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if ((int64_t) lm_slot.size() < Sn) lm_slot.assign((size_t) Sn, -1);
         auto& slot = lm_slot;
         auto& fillp = lm_fillp;
+        static const bool lm_fuse_down_acc_env = [] {
+            const char* e = std::getenv("STRATA_PF_LM_FUSE_DOWN_ACC");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool lm_direct_acc = lm_fuse_down_acc_env && fz_l && lay.native &&
+                                   lay.fmt[(size_t) l].gu_type != (int) strata::quant::Type::NVFP4;
+        if (lm_direct_acc) {
+            for (LmGrp& gp : grps) {
+                gp.b_at = b_used;
+                for (size_t j = gp.j0; j < gp.j1; ++j) bounds[b_used++] = ents[j].r0 - gp.r0;
+                bounds[b_used++] = gp.nr;
+                gp.u_at = 0;
+                gp.uo_at = 0;
+                gp.nu = 0;
+            }
+            if (rows > 0) std::memcpy(u_w, row_w.data(), (size_t) rows * sizeof(float));
+        } else {
         for (LmGrp& gp : grps) {
             gp.b_at = b_used;
             for (size_t j = gp.j0; j < gp.j1; ++j) bounds[b_used++] = ents[j].r0 - gp.r0;
@@ -9736,6 +9777,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             gp.nu = nu;
             u_used += nu;
             uo_used += nu + 1;
+        }
         }
         // (u_rows / u_w are indexed by the group's own row range [r0, r0 + nr) of the layer)
         cudaMemcpyAsync(lb.tab, th, (size_t) at * 4, cudaMemcpyHostToDevice, cs);
@@ -9929,7 +9971,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fused::want_dm_f16(false);
                 fused::p1a_input(lb.mixed_h, m.H_bytes);
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
-                else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                else if (lm_direct_acc) {
+                    fused::set_direct_acc(d_u_w + gp.r0);
+                    fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, lb.acc, cs);
+                    fused::set_direct_acc(nullptr);
+                } else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 fused::p1a_input(nullptr, 0);
                 if (fz_nrel > 0) {   // one shared event for the whole group (mirrors group_lm)
                     const int rel = fz_rel[fz_nrel - 1];
@@ -9940,8 +9986,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                     fz_nrel = 0;
                 }
-                pt.mark(kPfCombine, cs);
-                moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0, d_u_w + gp.r0, gp.nu, lb.acc, cs);
+                if (!lm_direct_acc) {
+                    pt.mark(kPfCombine, cs);
+                    moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0, d_u_w + gp.r0, gp.nu, lb.acc, cs);
+                }
                 ++lm_groups;
                 ++lm_groups_fz;
                 ++gi;
@@ -10179,6 +10227,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 m.gemm.f16(X, sl.dst, Y, T, w->ne1, w->ne0, 0, 0.0f);
                 return true;
             };
+            int64_t pooled16_ready = 0;
+            int64_t pooled16_seg = -1;
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
                 core::progress_beat();
@@ -10619,18 +10669,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const int64_t sel_step = sel_f16_5 ? (m.sel_batch * 2) : m.sel_batch;
                         uint16_t* pooled16_ptr = nullptr;
                         int64_t pooled16_conv = 0;
-                        if (sel_f16_5 && m.gemm.scratch() != nullptr) {
+                        int64_t pooled16_start = 0;
+                        if (sel_f16_5 && m.attn != nullptr) {
                             const int64_t max_act = std::min<int64_t>(
                                 m.max_blocks,
                                 (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
                                                                  strata::kernels::kStepNBid)] + 1);
                             const int64_t need16 = max_act * s.idx_dim;
-                            if (need16 > 0 && lw_off + need16 + 128 <= m.gemm.scratch_elems()) {
-                                const int64_t base16 = (m.gemm.scratch_elems() - need16) & ~127ll;
-                                if (base16 >= lw_off) {
-                                    pooled16_ptr = m.gemm.scratch() + base16;
-                                    pooled16_conv = max_act;
+                            if (need16 > 0 && (uint64_t) need16 * 2u <= (uint64_t) m.T * ZV * sizeof(float)) {
+                                pooled16_ptr = reinterpret_cast<uint16_t*>(m.attn);
+                                if (pooled16_seg != (int64_t) sub.seg) {
+                                    pooled16_ready = 0;
+                                    pooled16_seg = (int64_t) sub.seg;
                                 }
+                                pooled16_start = pooled16_ready;
+                                pooled16_conv = max_act;
                             }
                         }
                         for (int64_t q0 = 0; q0 < T; q0 += sel_step) {
@@ -10643,8 +10696,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 strata::kernels::qsa_select_f16_run(
                                     st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb, m.max_blocks, m.cap, s,
                                     reinterpret_cast<uint16_t*>(m.sel_scores), m.sel_ids + q0 * m.cap, cs, active,
-                                    pooled16_ptr, pooled16_conv)) {
+                                    pooled16_ptr, pooled16_conv, pooled16_start)) {
+                                if (pooled16_ptr != nullptr && pooled16_conv > pooled16_ready)
+                                    pooled16_ready = pooled16_conv;
                                 pooled16_conv = 0;
+                                pooled16_start = 0;
                                 continue;
                             }
                             if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
@@ -10662,6 +10718,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                            strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                         m.Qf, m.attn_h, ZV, T, cs);
+                        if (!gated) pooled16_ready = 0;
                         if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, cs)))
                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
