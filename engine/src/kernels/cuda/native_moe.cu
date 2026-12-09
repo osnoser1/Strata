@@ -201,7 +201,7 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
     }
     const float4 sh = shared4[c4];
     if constexpr (GATED) {
-        const float g = __fdividef(1.0f, 1.0f + __expf(-shared_gate[tk]));
+        const float g = __fdividef(1.0f, 1.0f + __expf(-shared_gate_[tk]));
         sum.x += __fmul_rn(sh.x, g);
         sum.y += __fmul_rn(sh.y, g);
         sum.z += __fmul_rn(sh.z, g);
