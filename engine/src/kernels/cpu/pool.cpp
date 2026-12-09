@@ -1555,7 +1555,9 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
     if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
     const int64_t dg_c = dg ? now_ns() : 0;
-    wait_parked("after a phase");
+    // Skip post-phase park wait when !per_worker_ && !numa_phase() && !dg: wait_done already guarantees every task
+    // completed and no remaining epoch-e worker can claim after done==n_tasks; the next run_phase waits before mutating per_worker_.
+    if (per_worker_ || numa_phase() || dg) wait_parked("after a phase");
     if (dg) {
         const int64_t dg_d = now_ns();
         dg_wp_before_ns_ += dg_b - dg_a;

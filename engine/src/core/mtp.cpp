@@ -339,8 +339,25 @@ bool MtpDrafter::make_q4_head(std::string& err) {
         if (!mtp_to_float(head_->type(), src.data() + (size_t) r * in_row, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
         mtp_quant_q4_0(row.data(), dst.data() + (size_t) r * out_row, N);
     }
-    // the Q4_0 rows replace the subset in place (the buffer holds the wider of the two rows: bind, mtp_draft_head_row_cap)
-    if (cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: writing the draft head"; return false; }
+    // Re-allocate exact Q4_0 size when narrower than source rows (reclaims ~8 MiB for Q6_K -> Q4_0).
+    const size_t cap_bytes = (size_t) n_dvocab_ * (size_t) strata::core::mtp_draft_head_row_cap((int64_t) in_row, N, true);
+    if (dst.size() < cap_bytes) {
+        void* shrunk = nullptr;
+        if (cudaMalloc(&shrunk, dst.size()) == cudaSuccess) {
+            if (cudaMemcpy(shrunk, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(shrunk);
+                err = "mtp: writing the draft head"; return false;
+            }
+            cudaFree(dhead_);
+            dhead_ = (uint8_t*) shrunk;
+            if (vram_ >= cap_bytes - dst.size()) vram_ -= (cap_bytes - dst.size());
+        } else {
+            cudaGetLastError();
+            if (cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: writing the draft head"; return false; }
+        }
+    } else {
+        if (cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: writing the draft head"; return false; }
+    }
     dhead_type_ = GGML_Q4_0;
     std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB read per step, was %.1f)\n",
                  (long long) n_dvocab_, (double) dst.size() / 1048576.0, (double) src.size() / 1048576.0);

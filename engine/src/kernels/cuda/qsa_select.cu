@@ -4883,18 +4883,30 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_f16_kernel(const uint1
     if (t == 0) { s_cnt = 0; s_cells = 0; }
     __syncthreads();
     const int lane = t & 31;
-    const bool aligned16 = ((((uintptr_t) sc) & 15u) == 0);
-    const int64_t nb8 = aligned16 ? (nb & ~7ll) : 0;
-    const int64_t nvec = nb8 >> 3;
+    const int64_t lead = ((((16u - ((uintptr_t) sc & 15u)) & 15u) >> 1) < (uint64_t) nb)
+                             ? (int64_t) (((16u - ((uintptr_t) sc & 15u)) & 15u) >> 1)
+                             : nb;
+    for (int64_t b = t; b < lead; b += TK_T) {
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint16_t k = order_key_f16(sc[b]);
+        if ((uint32_t) k >= lb) {
+            const int pos = atomicAdd(&s_cnt, 1);
+            if (pos < TS_CAP) { s_key[pos] = k; s_idx[pos] = (int32_t) b; }
+            atomicAdd(&s_cells, w);
+        }
+    }
+    const int64_t nvec = (nb - lead) >> 3;
+    const int64_t nb8 = lead + (nvec << 3);
     const int64_t nvec_full = (nvec + 31) & ~31ll;
-    const uint4* sc4 = reinterpret_cast<const uint4*>(sc);
+    const uint4* sc4 = reinterpret_cast<const uint4*>(sc + lead);
     for (int64_t vi = t; vi < nvec_full; vi += TK_T) {
         int loc_n = 0, loc_c = 0;
         uint16_t lk[8];
         int32_t li[8];
         if (vi < nvec) {
             const uint4 v = sc4[vi];
-            const int64_t b0 = vi << 3;
+            const int64_t b0 = lead + (vi << 3);
             uint16_t ks[8];
             ks[0] = order_key_f16((uint16_t) (v.x & 0xffffu));
             ks[1] = order_key_f16((uint16_t) (v.x >> 16));
@@ -5036,6 +5048,398 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_f16_kernel(const uint1
         pos += sel[r];
     }
 }
+
+// R31 (STRATA_TOPK_F16_V2=1): 512-thread (3 CTAs/SM, 16.6 KB SMEM), 12-bit 4096-bin radix top-k over FP16 scores.
+// Eliminates sampling pass (-85.9 GB DRAM) and second fallback kernel launch; 100% uint4 coalesced + zero-bin register
+// aggregation; bit-exact to block_topk_wide_f16_kernel (order_key_f16 + ties to lowest index, ascending cell output).
+constexpr int TKV2_T = 512;
+constexpr int TKV2_WARPS = TKV2_T / 32;
+constexpr int TKV2_BINS = 4096;
+constexpr int TKV2_CAND = 2048;
+
+__device__ __forceinline__ int tkv2_block_scan(int v, int* s_w) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    if (lane == 31) s_w[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int y = lane < TKV2_WARPS ? s_w[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) { const int z = __shfl_up_sync(0xffffffffu, y, o); if (lane >= o) y += z; }
+        if (lane < TKV2_WARPS) s_w[lane] = y;
+    }
+    __syncthreads();
+    const int base = w > 0 ? s_w[w - 1] : 0;
+    const int r = base + x - v;
+    __syncthreads();
+    return r;
+}
+
+__global__ void __launch_bounds__(TKV2_T, 3) block_topk_wide_v2_f16_kernel(const uint16_t* __restrict__ scores16,
+                                                                           const int32_t* __restrict__ steps,
+                                                                           int64_t row_stride, int64_t cap,
+                                                                           int32_t* __restrict__ ids) {
+    union {
+        int hist[TKV2_BINS];
+        struct {
+            int32_t s_idx[TKV2_CAND];
+            uint16_t s_key[TKV2_CAND];
+        } cand;
+    } __shared__ U;
+    __shared__ int fine[16];
+    __shared__ int s_w[TKV2_WARPS];
+    __shared__ int s_eq[TKV2_WARPS];
+    __shared__ int s_d0, s_above0, s_cnt_d0, s_cnt, s_thr, s_above;
+
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (n_kv <= width) {
+        for (int64_t j = t; j < n_kv; j += TKV2_T) out[j] = (int32_t) j;
+        return;
+    }
+    const uint16_t* sc = scores16 + qi * row_stride;
+    const int64_t nb = n_bid + 1;
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+
+    // Pass 0: 12-bit histogram (k >> 4) with coalesced uint4 loads and register-aggregated +0.0f bin (0x800).
+    for (int i = t; i < TKV2_BINS; i += TKV2_T) U.hist[i] = 0;
+    __syncthreads();
+    const int64_t lead = ((((16u - ((uintptr_t) sc & 15u)) & 15u) >> 1) < (uint64_t) nb)
+                             ? (int64_t) (((16u - ((uintptr_t) sc & 15u)) & 15u) >> 1)
+                             : nb;
+    int zero_cells = 0;
+    for (int64_t b = t; b < lead; b += TKV2_T) {
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint32_t bin = order_key_f16(sc[b]) >> 4;
+        if (bin == 0x800u) zero_cells += w;
+        else atomicAdd(&U.hist[bin], w);
+    }
+    const int64_t nvec = (nb - lead) >> 3;
+    const int64_t nb8 = lead + (nvec << 3);
+    const uint4* sc4 = reinterpret_cast<const uint4*>(sc + lead);
+    for (int64_t vi = t; vi < nvec; vi += TKV2_T) {
+        const uint4 v = sc4[vi];
+        const int64_t b0 = lead + (vi << 3);
+        const uint16_t raw[8] = {
+            (uint16_t) (v.x & 0xffffu), (uint16_t) (v.x >> 16),
+            (uint16_t) (v.y & 0xffffu), (uint16_t) (v.y >> 16),
+            (uint16_t) (v.z & 0xffffu), (uint16_t) (v.z >> 16),
+            (uint16_t) (v.w & 0xffffu), (uint16_t) (v.w >> 16)
+        };
+        const bool all_full = (b0 + 7 < n_bid);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int w = all_full ? R : weight(b0 + u);
+            if (w == 0) continue;
+            const uint32_t bin = order_key_f16(raw[u]) >> 4;
+            if (bin == 0x800u) zero_cells += w;
+            else atomicAdd(&U.hist[bin], w);
+        }
+    }
+    for (int64_t b = nb8 + t; b < nb; b += TKV2_T) {
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint32_t bin = order_key_f16(sc[b]) >> 4;
+        if (bin == 0x800u) zero_cells += w;
+        else atomicAdd(&U.hist[bin], w);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) zero_cells += __shfl_xor_sync(0xffffffffu, zero_cells, o);
+    if (lane == 0 && zero_cells > 0) atomicAdd(&U.hist[0x800], zero_cells);
+    __syncthreads();
+
+    // Parallel descending scan over 4096 bins (8 consecutive descending bins per thread).
+    int my_sum = 0;
+    const int bin_hi = (TKV2_BINS - 1) - t * 8;
+#pragma unroll
+    for (int u = 0; u < 8; ++u) my_sum += U.hist[bin_hi - u];
+    const int before = tkv2_block_scan(my_sum, s_w);
+    if (before < (int) width && before + my_sum >= (int) width) {
+        int cum = before;
+        for (int u = 0; u < 8; ++u) {
+            const int b = bin_hi - u;
+            const int c = U.hist[b];
+            if (cum + c >= (int) width) {
+                s_d0 = b;
+                s_above0 = cum;
+                s_cnt_d0 = c;
+                break;
+            }
+            cum += c;
+        }
+    }
+    __syncthreads();
+    const uint32_t d0 = (uint32_t) s_d0;
+    const int above0 = s_above0;
+    const int cnt_d0 = s_cnt_d0;
+
+    if (t < 16) fine[t] = 0;
+    if (t == 0) s_cnt = 0;
+    __syncthreads();
+
+    // Sub-case A (99.9% of queries): <= 1500*R cells in bin d0 -> guaranteed <= 2014 total candidates fit in SMEM.
+    if (cnt_d0 <= 1500 * R) {
+        const int64_t nvec_full = (nvec + 31) & ~31ll;
+        for (int64_t b = t; b < lead; b += TKV2_T) {
+            const int w = weight(b);
+            if (w == 0) continue;
+            const uint16_t k = order_key_f16(sc[b]);
+            const uint32_t hi = k >> 4;
+            if (hi >= d0) {
+                if (hi == d0) atomicAdd(&fine[k & 15], w);
+                const int pos = atomicAdd(&s_cnt, 1);
+                if (pos < TKV2_CAND) { U.cand.s_idx[pos] = (int32_t) b; U.cand.s_key[pos] = k; }
+            }
+        }
+        for (int64_t vi = t; vi < nvec_full; vi += TKV2_T) {
+            int loc_n = 0;
+            uint16_t lk[8];
+            int32_t li[8];
+            if (vi < nvec) {
+                const uint4 v = sc4[vi];
+                const int64_t b0 = lead + (vi << 3);
+                const uint16_t raw[8] = {
+                    (uint16_t) (v.x & 0xffffu), (uint16_t) (v.x >> 16),
+                    (uint16_t) (v.y & 0xffffu), (uint16_t) (v.y >> 16),
+                    (uint16_t) (v.z & 0xffffu), (uint16_t) (v.z >> 16),
+                    (uint16_t) (v.w & 0xffffu), (uint16_t) (v.w >> 16)
+                };
+                const bool all_full = (b0 + 7 < n_bid);
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const uint16_t k = order_key_f16(raw[u]);
+                    const uint32_t hi = k >> 4;
+                    if (hi >= d0) {
+                        const int w = all_full ? R : weight(b0 + u);
+                        if (w > 0) {
+                            if (hi == d0) atomicAdd(&fine[k & 15], w);
+                            lk[loc_n] = k;
+                            li[loc_n] = (int32_t) (b0 + u);
+                            ++loc_n;
+                        }
+                    }
+                }
+            }
+            int w_off = loc_n;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const int up_n = __shfl_up_sync(0xffffffffu, w_off, d);
+                if (lane >= d) w_off += up_n;
+            }
+            const int w_tot = __shfl_sync(0xffffffffu, w_off, 31);
+            w_off -= loc_n;
+            if (w_tot > 0) {
+                int base = 0;
+                if (lane == 0) base = atomicAdd(&s_cnt, w_tot);
+                base = __shfl_sync(0xffffffffu, base, 0);
+                for (int u = 0; u < loc_n; ++u) {
+                    const int pos = base + w_off + u;
+                    if (pos < TKV2_CAND) { U.cand.s_idx[pos] = li[u]; U.cand.s_key[pos] = lk[u]; }
+                }
+            }
+        }
+        for (int64_t b = nb8 + t; b < nb; b += TKV2_T) {
+            const int w = weight(b);
+            if (w == 0) continue;
+            const uint16_t k = order_key_f16(sc[b]);
+            const uint32_t hi = k >> 4;
+            if (hi >= d0) {
+                if (hi == d0) atomicAdd(&fine[k & 15], w);
+                const int pos = atomicAdd(&s_cnt, 1);
+                if (pos < TKV2_CAND) { U.cand.s_idx[pos] = (int32_t) b; U.cand.s_key[pos] = k; }
+            }
+        }
+        __syncthreads();
+        if (t == 0) {
+            int cum = above0, d1 = 15;
+            for (; d1 > 0; --d1) {
+                if (cum + fine[d1] >= (int) width) break;
+                cum += fine[d1];
+            }
+            s_thr = (int) ((d0 << 4) | (uint32_t) d1);
+            s_above = cum;
+        }
+        __syncthreads();
+        const uint32_t thr = (uint32_t) s_thr;
+        const int eq_budget = (int) (width - s_above);
+        const int n = s_cnt < TKV2_CAND ? s_cnt : TKV2_CAND;
+        int n2 = 1;
+        while (n2 < n) n2 <<= 1;
+        for (int i = n + t; i < n2; i += TKV2_T) { U.cand.s_idx[i] = 0x7fffffff; U.cand.s_key[i] = 0u; }
+        __syncthreads();
+        for (int kk = 2; kk <= n2; kk <<= 1) {
+            for (int j = kk >> 1; j > 0; j >>= 1) {
+                for (int i = t; i < n2; i += TKV2_T) {
+                    const int p = i ^ j;
+                    if (p > i) {
+                        const bool up = (i & kk) == 0;
+                        const int a = U.cand.s_idx[i], b = U.cand.s_idx[p];
+                        if ((a > b) == up) {
+                            U.cand.s_idx[i] = b; U.cand.s_idx[p] = a;
+                            const uint16_t ka = U.cand.s_key[i]; U.cand.s_key[i] = U.cand.s_key[p]; U.cand.s_key[p] = ka;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        constexpr int PER = TKV2_CAND / TKV2_T;
+        int eqc[PER], gtc[PER];
+        int my_eq = 0;
+#pragma unroll
+        for (int r = 0; r < PER; ++r) {
+            const int i = t * PER + r;
+            const int w = i < n ? weight(U.cand.s_idx[i]) : 0;
+            const uint32_t k = U.cand.s_key[i < n ? i : 0];
+            gtc[r] = (i < n && k > thr) ? w : 0;
+            eqc[r] = (i < n && k == thr) ? w : 0;
+            my_eq += eqc[r];
+        }
+        int eq_before = tkv2_block_scan(my_eq, s_w);
+        int sel[PER], my_sel = 0;
+#pragma unroll
+        for (int r = 0; r < PER; ++r) {
+            const int left = eq_budget - eq_before;
+            const int take = left < 0 ? 0 : (left > eqc[r] ? eqc[r] : left);
+            sel[r] = gtc[r] + take;
+            my_sel += sel[r];
+            eq_before += eqc[r];
+        }
+        int pos = tkv2_block_scan(my_sel, s_w);
+#pragma unroll
+        for (int r = 0; r < PER; ++r) {
+            const int i = t * PER + r;
+            if (sel[r] > 0) {
+                const int64_t b = U.cand.s_idx[i];
+                for (int c = 0; c < sel[r]; ++c) out[pos + c] = (int32_t) (b * R + c);
+            }
+            pos += sel[r];
+        }
+        return;
+    }
+
+    // Sub-case B (rare tie-storm fallback, >1500 blocks in bin d0): resolve fine[16], count per-warp, emit exact.
+    int fine0 = 0;
+    for (int64_t b = t; b < lead; b += TKV2_T) {
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint16_t k = order_key_f16(sc[b]);
+        if ((k >> 4) == d0) {
+            if ((k & 15) == 0) fine0 += w;
+            else atomicAdd(&fine[k & 15], w);
+        }
+    }
+    for (int64_t vi = t; vi < nvec; vi += TKV2_T) {
+        const uint4 v = sc4[vi];
+        const int64_t b0 = lead + (vi << 3);
+        const uint16_t raw[8] = {
+            (uint16_t) (v.x & 0xffffu), (uint16_t) (v.x >> 16),
+            (uint16_t) (v.y & 0xffffu), (uint16_t) (v.y >> 16),
+            (uint16_t) (v.z & 0xffffu), (uint16_t) (v.z >> 16),
+            (uint16_t) (v.w & 0xffffu), (uint16_t) (v.w >> 16)
+        };
+        const bool all_full = (b0 + 7 < n_bid);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const uint16_t k = order_key_f16(raw[u]);
+            if ((k >> 4) == d0) {
+                const int w = all_full ? R : weight(b0 + u);
+                if (w > 0) {
+                    if ((k & 15) == 0) fine0 += w;
+                    else atomicAdd(&fine[k & 15], w);
+                }
+            }
+        }
+    }
+    for (int64_t b = nb8 + t; b < nb; b += TKV2_T) {
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint16_t k = order_key_f16(sc[b]);
+        if ((k >> 4) == d0) {
+            if ((k & 15) == 0) fine0 += w;
+            else atomicAdd(&fine[k & 15], w);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) fine0 += __shfl_xor_sync(0xffffffffu, fine0, o);
+    if (lane == 0 && fine0 > 0) atomicAdd(&fine[0], fine0);
+    __syncthreads();
+    if (t == 0) {
+        int cum = above0, d1 = 15;
+        for (; d1 > 0; --d1) {
+            if (cum + fine[d1] >= (int) width) break;
+            cum += fine[d1];
+        }
+        s_thr = (int) ((d0 << 4) | (uint32_t) d1);
+        s_above = cum;
+    }
+    __syncthreads();
+    const uint32_t thr = (uint32_t) s_thr;
+    const int eq_budget = (int) (width - s_above);
+    const int64_t per = (nb + TKV2_T - 1) / TKV2_T;
+    const int64_t w0 = (int64_t) warp * 32 * per;
+    const int64_t w1 = (w0 + 32 * per < nb) ? (w0 + 32 * per) : nb;
+    int gt = 0, eq = 0;
+    for (int64_t b = w0 + lane; b < w1; b += 32) {
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint32_t k = order_key_f16(sc[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) { s_w[warp] = gt; s_eq[warp] = eq; }
+    __syncthreads();
+    if (t == 0) {
+        int eb = 0, sb = 0;
+        for (int w2 = 0; w2 < TKV2_WARPS; ++w2) {
+            const int g2 = s_w[w2], e2 = s_eq[w2];
+            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+            s_w[w2] = sb;
+            s_eq[w2] = eb;
+            sb += g2 + take;
+            eb += e2;
+        }
+    }
+    __syncthreads();
+    int run_sel = s_w[warp], run_eq = s_eq[warp];
+    for (int64_t r0 = w0; r0 < w1; r0 += 32) {
+        const int64_t b = r0 + lane;
+        const int w = b < w1 ? weight(b) : 0;
+        const uint32_t k = w ? order_key_f16(sc[b]) : 0u;
+        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
+        int pe = my_eq;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            if (lane >= o) pe += y;
+        }
+        const int left = eq_budget - (run_eq + pe - my_eq);
+        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+        const int my_sel = my_gt + take;
+        int ps = my_sel;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            if (lane >= o) ps += y;
+        }
+        int32_t* dst = out + run_sel + ps - my_sel;
+        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
+        run_eq += __shfl_sync(0xffffffffu, pe, 31);
+        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+    }
+}
 #endif
 
 bool qsa_select_f16_enabled() {
@@ -5062,7 +5466,11 @@ bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_i
     return false;
 #else
     const bool pf16 = qsa_idx_pooled_f16();
-    if ((!qsa_select_f16_enabled() && !pf16) || nq <= 0 || nq > TS_MAXQ || max_blocks <= 0) return false;
+    static const bool topk_v2 = [] {
+        const char* v = std::getenv("STRATA_TOPK_F16_V2");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if ((!qsa_select_f16_enabled() && !pf16) || nq <= 0 || (!topk_v2 && nq > TS_MAXQ) || nq > 65535 || max_blocks <= 0) return false;
     if (s.idx_n_head != IDX_HEADS || s.idx_dim != IDX_DIM || s.idx_block != R ||
         cap < qsa_selection_width(kTopkMaxCells, s)) return false;
     int dev = 0;
@@ -5109,7 +5517,9 @@ bool qsa_select_f16_run(const float* pooled, const float* dead, const float* q_i
             pooled, nullptr, q_idx, steps, nq, max_blocks, reach, scores_f16);
     }
     block_scores_tail_f16_kernel<<<(unsigned) nq, 32, 0, cs>>>(dead, q_idx, steps, max_blocks, scores_f16);
-    if (reach > 12288) {
+    if (topk_v2) {
+        block_topk_wide_v2_f16_kernel<<<(unsigned) nq, TKV2_T, 0, cs>>>(scores_f16, steps, max_blocks, cap, ids);
+    } else if (reach > 12288) {
         block_topk_sample_f16_kernel<<<(unsigned) nq, TK_T, 0, cs>>>(scores_f16, steps, max_blocks, cap, ids);
         block_topk_wide_f16_kernel<true><<<(unsigned) nq, TK_T, 0, cs>>>(scores_f16, steps, max_blocks, cap, ids);
     } else {

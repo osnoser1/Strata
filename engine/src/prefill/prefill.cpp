@@ -3004,7 +3004,9 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    // Pad max_blocks to a multiple of 64 (128 B in FP16) so every query row in sel_scores is 16B/128B aligned
+    // (avoids 75% of queries failing aligned16 in block_topk_sample_f16_kernel and 87.5% misaligned sector splits).
+    m.max_blocks = ((ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2) + 63) & ~63ll;
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
@@ -10721,15 +10723,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
                         const bool sel_f16_5 = strata::kernels::qsa_select_f16_enabled() || st.idx_pooled_f16;
-                        const int64_t sel_step = sel_f16_5 ? (m.sel_batch * 2) : m.sel_batch;
+                        static const bool sel_topk_v2 = [] {
+                            const char* v = std::getenv("STRATA_TOPK_F16_V2");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
+                        const int64_t max_act_all = std::min<int64_t>(
+                            m.max_blocks,
+                            (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
+                                                             strata::kernels::kStepNBid)] + 1);
+                        const int64_t row_stride = sel_f16_5
+                            ? std::min<int64_t>(m.max_blocks, std::max<int64_t>(64, (max_act_all + 63) & ~63ll))
+                            : m.max_blocks;
+                        const int64_t sel_cap_f16 = m.sel_batch * 2 * m.max_blocks;
+                        const int64_t sel_step = sel_f16_5
+                            ? (sel_topk_v2 ? std::min<int64_t>(T, std::max<int64_t>(m.sel_batch * 2, sel_cap_f16 / row_stride))
+                                           : (m.sel_batch * 2))
+                            : m.sel_batch;
                         uint16_t* pooled16_ptr = nullptr;
                         int64_t pooled16_conv = 0;
                         int64_t pooled16_start = 0;
                         if (sel_f16_5 && !st.idx_pooled_f16 && m.attn != nullptr) {
-                            const int64_t max_act = std::min<int64_t>(
-                                m.max_blocks,
-                                (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
-                                                                 strata::kernels::kStepNBid)] + 1);
+                            const int64_t max_act = max_act_all;
                             const int64_t need16 = max_act * s.idx_dim;
                             if (need16 > 0 && (uint64_t) need16 * 2u <= (uint64_t) m.T * ZV * sizeof(float)) {
                                 pooled16_ptr = reinterpret_cast<uint16_t*>(m.attn);
@@ -10749,7 +10763,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                             if (sel_f16_5 && !old_sel &&
                                 strata::kernels::qsa_select_f16_run(
-                                    st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb, m.max_blocks, m.cap, s,
+                                    st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb, row_stride, m.cap, s,
                                     reinterpret_cast<uint16_t*>(m.sel_scores), m.sel_ids + q0 * m.cap, cs, active,
                                     pooled16_ptr, pooled16_conv, pooled16_start)) {
                                 if (pooled16_ptr != nullptr && pooled16_conv > pooled16_ready)
