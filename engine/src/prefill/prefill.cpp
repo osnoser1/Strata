@@ -1,6 +1,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -10139,6 +10140,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             LayerW16Slot lw_slots[7];
             int64_t lw_off = 0;
             auto lw_proj = [&](const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name, int slot_idx) -> bool {
+#if !defined(STRATA_USE_HIP)
+                static const int pf_dense_i8 = [] {
+                    const char* e = std::getenv("STRATA_PF_DENSE_I8_TC");
+                    return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+                }();
+                if (pf_dense_i8 > 0 && w && w->native_data && T >= 64 &&
+                    strata::kernels::dense_i8_tc_type_ok(w->native_type) && m.gemm.scratch() != nullptr) {
+                    const size_t sc_bytes = (size_t) m.gemm.scratch_elems() * 2u;
+                    if (strata::kernels::dense_i8_tc_prefill_scratch_bytes(T, w->ne0) <= sc_bytes &&
+                        strata::kernels::dense_i8_tc_prefill(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0,
+                                                             w->ne1, 0.0f, m.gemm.scratch(), sc_bytes, cs)) {
+                        return true;
+                    }
+                }
+#endif
                 if (!layer_w16_ok || !w || !w->native_data || w->native_type < 0 || w->native_type == 40) {
                     return native_proj(m.gemm, w, X, Y, T, name, err);
                 }

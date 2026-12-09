@@ -1,6 +1,7 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
@@ -1541,6 +1542,18 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
         strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
         return;
+    }
+    static const int pf_dense_i8 = [] {
+        const char* e = std::getenv("STRATA_PF_DENSE_I8_TC");
+        return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+    }();
+    if (pf_dense_i8 > 0 && (ldx == 0 || ldx == K) && T >= 64 &&
+        strata::kernels::dense_i8_tc_type_ok(ggml_type) && scratch_ != nullptr) {
+        const size_t sc_bytes = (size_t) scratch_elems_ * 2u;
+        if (strata::kernels::dense_i8_tc_prefill_scratch_bytes(T, K) <= sc_bytes &&
+            strata::kernels::dense_i8_tc_prefill(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, scratch_, sc_bytes, stream_)) {
+            return;
+        }
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
