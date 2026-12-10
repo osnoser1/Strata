@@ -129,6 +129,8 @@ void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 /// dst[0, n) = src[0, n) in 16-byte loads (both 16-byte aligned; src may be mapped host memory: read over PCIe by
 /// the kernel, not queued on a copy engine).
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream);
+/// dst[0, n) += src[0, n) in 16-byte vectorized loads/stores (R34 P1 hybrid MoE merge).
+void add_f32_inplace(float* dst, const float* src, int64_t n, void* stream);
 /// Few-row experts (fewrows.hpp): writes one expert's native_expert_grouped plan on the device, so no host buffer is
 /// involved: rec = {u64 blob, i32 start[2] = {0, ne}, i32 n_groups = 1, i32 pad, i32 dst[ne] = o0 + i}.  1 <= ne <= 32.
 void fewrows_record(void* rec, const void* blob, int ne, int o0, void* stream);

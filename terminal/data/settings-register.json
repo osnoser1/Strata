@@ -41490,6 +41490,237 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LM_CPU_EARLY_DRAIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 9788,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9a1df1d9d4",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "9a1df1d9d4",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Drain completed CPU MoE accumulator slices asynchronously on cpu_h2d_stream during GPU attention (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LM_CPU_JOB_TOK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 9780,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9a1df1d9d4",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "9a1df1d9d4",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Target token batch size per CPU expert job in layer-major hybrid MoE prefill (default 128).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LM_CPU_PIN_COORD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 9792,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9a1df1d9d4",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "9a1df1d9d4",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Opt-in tuning switch STRATA_LM_CPU_PIN_COORD (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LM_CPU_QSA_MIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 9764,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "-1.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9a1df1d9d4",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "9a1df1d9d4",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Minimum position-adaptive CPU share on early QSA layers during layer-major prefill (default -1, disabled).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LM_CPU_SHARE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 9750,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9a1df1d9d4",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "9a1df1d9d4",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Fraction of routed MoE experts offloaded to AVX-512 CPU threads on GDN layers during layer-major prefill (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LM_CPU_SHARE_QSA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 9756,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9a1df1d9d4",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "9a1df1d9d4",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Fraction of routed MoE experts offloaded to AVX-512 CPU threads on QSA layers during layer-major prefill (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LM_CPU_WAVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 9772,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9a1df1d9d4",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "9a1df1d9d4",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Sub-chunk dispatch wave schedule for layer-major CPU hybrid MoE prefill (0=taper, -2=front-loaded low-tail).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LM_HIP",
    "backends": [
     "hip"
@@ -53222,6 +53453,39 @@
    "status": "research",
    "owner": "prefill",
    "note": "trial switch (OWN-4A, 11-10): the K-quant fused prompt kernels on the occupancy launch, 3 blocks per WGP; HIP only, off by default",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_LM_FUSE_DOWN_ACC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 9796,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9a1df1d9d4",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "9a1df1d9d4",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Opt-in tuning switch STRATA_PF_LM_FUSE_DOWN_ACC (default off).",
    "retire_after": "",
    "retired_in": ""
   },

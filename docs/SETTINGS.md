@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (619)
+## Switches you can turn on (627)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -325,6 +325,13 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_L3_PF` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
 | `STRATA_L3_PF_TOP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_LEND_MIRROR` | text | Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
+| `STRATA_LM_CPU_EARLY_DRAIN` | on / off | NVIDIA and AMD | - |
+| `STRATA_LM_CPU_JOB_TOK` | number | NVIDIA and AMD | - |
+| `STRATA_LM_CPU_PIN_COORD` | on / off | NVIDIA and AMD | - |
+| `STRATA_LM_CPU_QSA_MIN` | number | NVIDIA and AMD | - |
+| `STRATA_LM_CPU_SHARE` | number | NVIDIA and AMD | - |
+| `STRATA_LM_CPU_SHARE_QSA` | number | NVIDIA and AMD | - |
+| `STRATA_LM_CPU_WAVE` | number | NVIDIA and AMD | - |
 | `STRATA_LM_HIP` | on / off | AMD | - |
 | `STRATA_LOGITS_DUMP` | on / off | NVIDIA and AMD, Intel Arc | [DETERMINISTIC.md](DETERMINISTIC.md), [KVA.md](KVA.md) |
 | `STRATA_LOGPOS_TOPK` | number | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
@@ -404,6 +411,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PF_GROUP_SCRATCH` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_HC_REGION` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_I8` | on / off | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
+| `STRATA_PF_LM_FUSE_DOWN_ACC` | on / off | NVIDIA and AMD | - |
 | `STRATA_PF_MXFP8` | number | NVIDIA and AMD | - |
 | `STRATA_PF_MXFP8_CACHE_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_PF_MXFP8_MIN_T` | number | NVIDIA and AMD | - |
