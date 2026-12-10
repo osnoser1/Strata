@@ -37916,6 +37916,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KV_UNSTAGE_ASYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 10152,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "46de643c25",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "46de643c25",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/lm_run",
+   "note": "Issue final super-chunk kv_unstage_to_host asynchronously on kv_copy stream with RAII drain (CUDA, default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KV_WIDE_HOST",
    "backends": [
     "sycl"

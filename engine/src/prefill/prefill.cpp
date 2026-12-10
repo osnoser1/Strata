@@ -1785,7 +1785,7 @@ struct Prefill::Impl {
     strata::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
     cudaStream_t kv_copy = nullptr;
-    cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
+    cudaEvent_t kv_released = nullptr, kv_ready = nullptr, kv_appended = nullptr, kv_unstage_done = nullptr;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};
@@ -1965,6 +1965,8 @@ void Prefill::release() {
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
+    if (impl_->kv_appended) cudaEventDestroy(impl_->kv_appended);
+    if (impl_->kv_unstage_done) cudaEventDestroy(impl_->kv_unstage_done);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
     if (impl_->lm.dev) cudaFree(impl_->lm.dev);
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
@@ -10142,6 +10144,29 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return false;
     }
 #endif
+    static const bool kv_prefetch_lm = [] {
+        const char* e = std::getenv("STRATA_KV_PREFETCH");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    static const bool kv_unstage_async_lm = [] {
+        const char* e = std::getenv("STRATA_KV_UNSTAGE_ASYNC");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if ((kv_prefetch_lm || kv_unstage_async_lm) && m.stage.present()) {
+        if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
+            (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
+            (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess) ||
+            (!m.kv_appended && cudaEventCreateWithFlags(&m.kv_appended, cudaEventDisableTiming) != cudaSuccess) ||
+            (!m.kv_unstage_done && cudaEventCreateWithFlags(&m.kv_unstage_done, cudaEventDisableTiming) != cudaSuccess)) {
+            (void) cudaGetLastError();
+        }
+    }
+    struct LmKvDrain {
+        cudaStream_t stream;
+        ~LmKvDrain() { if (stream) cudaStreamSynchronize(stream); }
+    } lm_kv_drain{m.kv_copy};
+    bool kv_released_recorded = false;
+    bool kv_unstage_pending = false;
     for (size_t sci = 0; sci < supers.size(); ++sci) {
         const std::vector<LmSub>& subs = supers[sci];
         int64_t Sn = 0;
@@ -10158,6 +10183,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         for (int64_t c = 0; c < nc; ++c) if (subs[(size_t) c].seg == 0) last_seg0 = c;
         ++lm_supers;
         lm_mid_ = true;
+        int64_t kv_prefetched_layer = -1, kv_prefetched_seg = -1;
+        bool single_seg = nc > 0;
+        for (int64_t c = 1; c < nc && single_seg; ++c)
+            if (subs[(size_t) c].seg != subs[0].seg) single_seg = false;
         for (int64_t l = LB; l <= LE; ++l) {
             const auto ta = Clock::now();
             if (l < LE && !lm_prefetch(l)) return false;
@@ -10173,6 +10202,24 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             int64_t qsa_index = 0, gdn_index = 0;
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
+            if (kv_prefetch_lm && single_seg && l < LE && l + 1 < LE && !core::is_qsa_layer(g, l) && core::is_qsa_layer(g, l + 1) &&
+                m.kv_copy != nullptr && m.kv_released != nullptr && m.kv_ready != nullptr && m.stage.present()) {
+                const int64_t seg0 = subs[0].seg;
+                const core::QsaState& st_next = ss_of((size_t) seg0)->qsa_states[qsa_index0];
+                if (st_next.kv_mode == 1) {
+                    const int64_t p0_first = segs[(size_t) seg0].pos0 + subs[0].c0;
+                    const auto s_next = core::qsa_shapes(g);
+                    if (kv_released_recorded) cudaStreamWaitEvent(m.kv_copy, m.kv_released, 0);
+                    strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st_next.host,
+                                                        core::qsa_kv_format(st_next),
+                                                        (p0_first + s_next.page_size - 1) / s_next.page_size, s_next, m.kv_copy);
+                    cudaEventRecord(m.kv_ready, m.kv_copy);
+                    kv_prefetched_layer = l + 1;
+                    kv_prefetched_seg = seg0;
+                }
+            }
+            int64_t kv_staged_seg = -1;
+            int64_t kv_dirty_p0 = -1, kv_dirty_p1 = -1;
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
                 core::progress_beat();
@@ -10470,11 +10517,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
                         const bool staged = st.kv_mode == 1;
-                        if (staged) {
+                        if (staged && kv_staged_seg != sub.seg) {
                             pt.mark(kPfKvStage, cs);
-                            strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                                                core::qsa_kv_format(st),
-                                                                (p0 + s.page_size - 1) / s.page_size, s, cs);
+                            if (kv_prefetched_layer == l && kv_prefetched_seg == sub.seg) {
+                                cudaStreamWaitEvent(cs, m.kv_ready, 0);
+                                kv_prefetched_layer = -1;
+                                kv_unstage_pending = false;
+                            } else {
+                                if (kv_unstage_pending && m.kv_unstage_done != nullptr) {
+                                    cudaStreamWaitEvent(cs, m.kv_unstage_done, 0);
+                                    kv_unstage_pending = false;
+                                }
+                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                    core::qsa_kv_format(st),
+                                                                    (p0 + s.page_size - 1) / s.page_size, s, cs);
+                            }
+                            kv_staged_seg = sub.seg;
                             pt.mark(kPfQsa, cs);
                         }
 #if defined(STRATA_USE_HIP)
@@ -10509,10 +10567,28 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                           st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs,
                                           host_w, staged ? &m.stage : nullptr);
-                            if (host_by_dma)
-                                strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
-                                                                    core::qsa_kv_format(st), p0 / s.page_size,
-                                                                    (p0 + T + s.page_size - 1) / s.page_size, s, cs);
+                            if (host_by_dma) {
+                                kv_dirty_p0 = kv_dirty_p0 < 0 ? p0 : std::min(kv_dirty_p0, p0);
+                                kv_dirty_p1 = std::max(kv_dirty_p1, p0 + T);
+                                if (c + 1 == nc || subs[(size_t) (c + 1)].seg != sub.seg) {
+                                    if (kv_unstage_async_lm && c + 1 == nc && m.kv_copy != nullptr &&
+                                        m.kv_appended != nullptr && m.kv_unstage_done != nullptr) {
+                                        cudaEventRecord(m.kv_appended, cs);
+                                        cudaStreamWaitEvent(m.kv_copy, m.kv_appended, 0);
+                                        strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                            core::qsa_kv_format(st), kv_dirty_p0 / s.page_size,
+                                                                            (kv_dirty_p1 + s.page_size - 1) / s.page_size, s, m.kv_copy);
+                                        cudaEventRecord(m.kv_unstage_done, m.kv_copy);
+                                        kv_unstage_pending = true;
+                                    } else {
+                                        strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                            core::qsa_kv_format(st), kv_dirty_p0 / s.page_size,
+                                                                            (kv_dirty_p1 + s.page_size - 1) / s.page_size, s, cs);
+                                    }
+                                    kv_dirty_p0 = -1;
+                                    kv_dirty_p1 = -1;
+                                }
+                            }
                         }
                         if (qsa_fuse_nr()) {
                             rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
@@ -10577,6 +10653,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        if (staged && c + 1 == nc && kv_prefetch_lm && m.kv_released != nullptr) {
+                            cudaEventRecord(m.kv_released, cs);
+                            kv_released_recorded = true;
+                        }
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
                         ++qsa_index;
                     } else {
