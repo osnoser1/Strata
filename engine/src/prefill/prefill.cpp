@@ -57,6 +57,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/iq_avx512.hpp"
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -1837,6 +1838,17 @@ struct Prefill::Impl {
         float* R2 = nullptr;
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
         cudaEvent_t ev_route = nullptr, ev_idsw_d2h = nullptr;
+        // R34 P1: sub-chunk pipelined CPU+GPU hybrid MoE prefill buffers (0 VRAM, lazy pinned RAM)
+        static constexpr int kLmCpuMaxSubs = 32;
+        uint8_t* cpu_xa_host = nullptr;
+        size_t cpu_xa_host_bytes = 0;
+        float* cpu_acc_host = nullptr;
+        size_t cpu_acc_host_n = 0;
+        cudaEvent_t ev_sub_ready[kLmCpuMaxSubs] = {};
+        cudaEvent_t ev_sub_d2h[kLmCpuMaxSubs] = {};
+        cudaEvent_t ev_attn_done = nullptr;
+        cudaEvent_t ev_cpu_acc_h2d[2] = {};
+        cudaEvent_t ev_dm_free[2] = {};
     } lm;
 };
 
@@ -1979,6 +1991,17 @@ void Prefill::release() {
             if (e) cudaEventDestroy(e);
     if (impl_->lm.ev_route) cudaEventDestroy(impl_->lm.ev_route);
     if (impl_->lm.ev_idsw_d2h) cudaEventDestroy(impl_->lm.ev_idsw_d2h);
+    if (impl_->lm.cpu_xa_host) cudaFreeHost(impl_->lm.cpu_xa_host);
+    if (impl_->lm.cpu_acc_host) cudaFreeHost(impl_->lm.cpu_acc_host);
+    for (int i = 0; i < Impl::LmBufs::kLmCpuMaxSubs; ++i) {
+        if (impl_->lm.ev_sub_ready[i]) cudaEventDestroy(impl_->lm.ev_sub_ready[i]);
+        if (impl_->lm.ev_sub_d2h[i]) cudaEventDestroy(impl_->lm.ev_sub_d2h[i]);
+    }
+    if (impl_->lm.ev_attn_done) cudaEventDestroy(impl_->lm.ev_attn_done);
+    for (int b = 0; b < 2; ++b) {
+        if (impl_->lm.ev_cpu_acc_h2d[b]) cudaEventDestroy(impl_->lm.ev_cpu_acc_h2d[b]);
+        if (impl_->lm.ev_dm_free[b]) cudaEventDestroy(impl_->lm.ev_dm_free[b]);
+    }
     impl_->steps_up.release();
     impl_->tok_up.release();
     impl_->up_ring.release();
@@ -9582,12 +9605,117 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<int> lm_pre_slot((size_t) NEr, -1);
     int lm_n_pre = 0;
 
+    // R34 P1: Sub-chunk pipelined CPU AVX-512 VNNI + GPU hybrid MoE prefill in layer-major walk.
+    static const double lm_cpu_share_gdn = [] {
+        const char* e = std::getenv("STRATA_LM_CPU_SHARE");
+        if (!e || !e[0]) return 0.0;
+        const double v = std::atof(e);
+        return v > 0.0 ? std::min(0.90, v) : 0.0;
+    }();
+    static const double lm_cpu_share_qsa = [] {
+        const char* e = std::getenv("STRATA_LM_CPU_SHARE_QSA");
+        if (e && e[0]) {
+            const double v = std::atof(e);
+            return v > 0.0 ? std::min(0.90, v) : 0.0;
+        }
+        return std::min(0.85, lm_cpu_share_gdn * 1.5);
+    }();
+    static const int lm_cpu_wave_subs = [] {
+        const char* e = std::getenv("STRATA_LM_CPU_WAVE");
+        if (e && e[0]) {
+            const int v = std::atoi(e);
+            return std::max(0, std::min(8, v));
+        }
+        return 0;   // 0 = taper schedule [3, 4, 3, 2, 2, 1, 1] (big middle waves, 1-subchunk tail)
+    }();
+    static const bool lm_fuse_down_acc_env = [] {
+        const char* e = std::getenv("STRATA_PF_LM_FUSE_DOWN_ACC");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    bool lm_cpu_bufs_ok = false;
+    if ((lm_cpu_share_gdn > 0.0 || lm_cpu_share_qsa > 0.0) && lb.r_dev && lb.xa != nullptr && lb.mixed == nullptr &&
+        lm_fuse_down_acc_env && m.Dm != nullptr && cpu_pool_ != nullptr && cpu_pool_->workers() > 1 && m.src != nullptr) {
+        lm_cpu_bufs_ok = true;
+        const size_t want_xa = fused::act_bytes(S, N);
+        if (lb.cpu_xa_host_bytes < want_xa) {
+            if (lb.cpu_xa_host) { cudaFreeHost(lb.cpu_xa_host); lb.cpu_xa_host = nullptr; lb.cpu_xa_host_bytes = 0; }
+            if (cudaHostAlloc((void**) &lb.cpu_xa_host, want_xa, cudaHostAllocDefault) == cudaSuccess) {
+                lb.cpu_xa_host_bytes = want_xa;
+            } else { cudaGetLastError(); lm_cpu_bufs_ok = false; }
+        }
+        const size_t want_acc = (size_t) S * (size_t) N;
+        if (lm_cpu_bufs_ok && lb.cpu_acc_host_n < want_acc) {
+            if (lb.cpu_acc_host) { cudaFreeHost(lb.cpu_acc_host); lb.cpu_acc_host = nullptr; lb.cpu_acc_host_n = 0; }
+            if (cudaHostAlloc((void**) &lb.cpu_acc_host, want_acc * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+                lb.cpu_acc_host_n = want_acc;
+            } else { cudaGetLastError(); lm_cpu_bufs_ok = false; }
+        }
+        for (int i = 0; lm_cpu_bufs_ok && i < Impl::LmBufs::kLmCpuMaxSubs; ++i) {
+            for (cudaEvent_t* ev : {&lb.ev_sub_ready[i], &lb.ev_sub_d2h[i]}) {
+                if (*ev == nullptr && cudaEventCreateWithFlags(ev, cudaEventDisableTiming) != cudaSuccess) {
+                    cudaGetLastError(); *ev = nullptr; lm_cpu_bufs_ok = false; break;
+                }
+            }
+        }
+        for (cudaEvent_t* ev : {&lb.ev_attn_done, &lb.ev_cpu_acc_h2d[0], &lb.ev_cpu_acc_h2d[1], &lb.ev_dm_free[0], &lb.ev_dm_free[1]}) {
+            if (lm_cpu_bufs_ok && *ev == nullptr && cudaEventCreateWithFlags(ev, cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError(); *ev = nullptr; lm_cpu_bufs_ok = false;
+            }
+        }
+    }
+    const int lm_cpu_n_stripes = (int) ((S + 15) / 16);
+    std::unique_ptr<std::atomic_flag[]> lm_cpu_locks;
+    if (lm_cpu_bufs_ok) lm_cpu_locks.reset(new std::atomic_flag[(size_t) lm_cpu_n_stripes]);
+    struct LmCpuState {
+        bool active = false;
+        bool pool_held = false;
+        std::vector<uint8_t> mask;
+        std::vector<const uint8_t*> blobs;
+        std::atomic<int> d2h_enqueued{0};
+        std::atomic<int> cpu_done{0};
+        std::atomic<bool> abort{false};
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread coord;
+        double compute_ms = 0.0;
+        int64_t rows_done = 0;
+        void stop() {
+            if (coord.joinable()) {
+                abort.store(true, std::memory_order_release);
+                { std::lock_guard<std::mutex> lk(mu); }
+                cv.notify_all();
+                coord.join();
+            }
+            if (pool_held) {
+                g_cpu_pool_busy.store(false, std::memory_order_release);
+                pool_held = false;
+            }
+            active = false;
+        }
+        ~LmCpuState() { stop(); }
+    } lm_cpu;
+    lm_cpu.mask.assign((size_t) NEr, 0);
+    lm_cpu.blobs.assign((size_t) NEr, nullptr);
+    double lm_cpu_total_compute_ms = 0.0, lm_cpu_total_wait_ms = 0.0;
+    double lm_cpu_gdn_compute_ms = 0.0, lm_cpu_gdn_wait_ms = 0.0;
+    double lm_cpu_qsa_compute_ms = 0.0, lm_cpu_qsa_wait_ms = 0.0;
+    int64_t lm_cpu_total_rows = 0, lm_routed_total_rows = 0;
+
     // ---- one layer's experts over the super-chunk's Sn tokens
-    auto lm_experts = [&](int64_t l, int64_t Sn, bool idsw_async) -> bool {
+    auto lm_experts = [&](int64_t l, int64_t Sn, bool idsw_async, const std::vector<LmSub>& cur_subs) -> bool {
         const auto th0 = Clock::now();
         const int64_t rows = Sn * K;
+        const bool cpu_on = lm_cpu.active;
+        const int cur_nc = (int) cur_subs.size();
         int32_t* idsw = lb.idsw_host;
-        if (idsw_async) {
+        if (cpu_on) {
+            core::progress_at("reading the prompt (layer-major): waiting for sub-chunk routing D2H at layer", l, pos0);
+            if (cudaEventSynchronize(lb.ev_sub_d2h[cur_nc - 1]) != cudaSuccess) {
+                lm_cpu.stop();
+                err = std::string("prefill (layer-major): ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else if (idsw_async) {
             core::progress_at("reading the prompt (layer-major): waiting for routing D2H at layer", l, pos0);
             if (cudaEventSynchronize(lb.ev_idsw_d2h) != cudaSuccess) {
                 err = std::string("prefill (layer-major): ") + cudaGetErrorString(cudaGetLastError());
@@ -9614,9 +9742,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         auto& off = lm_off;
         for (int64_t i = 0; i < rows; ++i) {
             const int32_t e = ids_h[(size_t) i];
-            if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
-            ++cnt[(size_t) e];
+            if (e < 0 || e >= NEr) { lm_cpu.stop(); err = "prefill (layer-major): routed id out of range"; return false; }
+            if (!cpu_on || !lm_cpu.mask[(size_t) e]) ++cnt[(size_t) e];
         }
+        lm_routed_total_rows += rows;
         if (on_routes) on_routes(l, ids_h, rows);
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
@@ -9626,6 +9755,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
         const bool fp16_l = !mmq_plan().layer[(size_t) l] && !fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
         for (int32_t e = 0; e < NEr; ++e) off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
+        const int64_t rows_gpu = off[(size_t) NEr];
         // ---- the routed experts in id order (or GPUOS readiness-tier + row-count order when STRATA_MMQ_TIER_SORT=1 /
         // STRATA_MMQ_RESIDENT_SORT_NE=1): resident ones from the cache, the others staged once (run_impl's walk)
         // (started before the tables are built: the stager's threads read while the host builds them)
@@ -9681,13 +9811,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         // the tables: rows sorted by expert (token order within one), then per group its bounds and per-token CSR
         int32_t* th = lb.tab_host;
         int32_t* row_tok = th;
-        lm_row_w.resize((size_t) rows);
+        lm_row_w.resize((size_t) rows_gpu);
         auto& row_w = lm_row_w;
         {
             lm_fill.assign(off.begin(), off.end() - 1);
             auto& fill = lm_fill;
             for (int64_t i = 0; i < rows; ++i) {
                 const int32_t e = ids_h[(size_t) i];
+                if (cpu_on && lm_cpu.mask[(size_t) e]) continue;
                 const int32_t p = fill[(size_t) e]++;
                 row_tok[p] = (int32_t) (i / K);
                 row_w[(size_t) p] = w_h[(size_t) i];
@@ -9716,30 +9847,26 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             grps.push_back(gp);
         }
         const int64_t E = (int64_t) ents.size();
-        if (E > lm_entries_max(rows, G)) { err = "prefill (layer-major): more expert entries than the tables hold"; return false; }
-        int64_t at = rows;
+        if (E > lm_entries_max(rows_gpu, G)) { lm_cpu.stop(); err = "prefill (layer-major): more expert entries than the tables hold"; return false; }
+        int64_t at = rows_gpu;
         int32_t* bounds = th + at;
         int64_t b_used = 0;
-        at += 2 * lm_entries_max(rows, G);
+        at += 2 * lm_entries_max(rows_gpu, G);
         int32_t* u_tok = th + at;
-        at += rows;
+        at += rows_gpu;
         int32_t* u_off = th + at;
-        at += rows + lm_entries_max(rows, G);
+        at += rows_gpu + lm_entries_max(rows_gpu, G);
         int32_t* u_rows = th + at;
-        at += rows;
+        at += rows_gpu;
         float* u_w = (float*) (th + at);
-        at += rows;
-        if (at > (int64_t) lb.tab_n || at > (int64_t) lb.tab_host_n) { err = "prefill (layer-major): the tables overflow"; return false; }
+        at += rows_gpu;
+        if (at > (int64_t) lb.tab_n || at > (int64_t) lb.tab_host_n) { lm_cpu.stop(); err = "prefill (layer-major): the tables overflow"; return false; }
         int64_t u_used = 0, uo_used = 0;
         // per group, the tokens in order of first appearance and each token's rows in row order (counting, O(rows));
         // `slot` maps a token to its place in the group (-1: not in it), reset through the group's own token list
         if ((int64_t) lm_slot.size() < Sn) lm_slot.assign((size_t) Sn, -1);
         auto& slot = lm_slot;
         auto& fillp = lm_fillp;
-        static const bool lm_fuse_down_acc_env = [] {
-            const char* e = std::getenv("STRATA_PF_LM_FUSE_DOWN_ACC");
-            return e != nullptr && e[0] != '\0' && e[0] != '0';
-        }();
         const bool lm_direct_acc = lm_fuse_down_acc_env && fz_l && lay.native &&
                                    lay.fmt[(size_t) l].gu_type != (int) strata::quant::Type::NVFP4;
         if (lm_direct_acc) {
@@ -9751,7 +9878,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 gp.uo_at = 0;
                 gp.nu = 0;
             }
-            if (rows > 0) std::memcpy(u_w, row_w.data(), (size_t) rows * sizeof(float));
+            if (rows_gpu > 0) std::memcpy(u_w, row_w.data(), (size_t) rows_gpu * sizeof(float));
         } else {
         for (LmGrp& gp : grps) {
             gp.b_at = b_used;
@@ -9782,13 +9909,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         }
         // (u_rows / u_w are indexed by the group's own row range [r0, r0 + nr) of the layer)
-        cudaMemcpyAsync(lb.tab, th, (size_t) at * 4, cudaMemcpyHostToDevice, cs);
+        if (at > 0) cudaMemcpyAsync(lb.tab, th, (size_t) at * 4, cudaMemcpyHostToDevice, cs);
         const int32_t* d_row_tok = lb.tab;
-        const int32_t* d_bounds = lb.tab + rows;
-        const int32_t* d_u_tok = lb.tab + rows + 2 * lm_entries_max(rows, G);
-        const int32_t* d_u_off = d_u_tok + rows;
-        const int32_t* d_u_rows = d_u_off + rows + lm_entries_max(rows, G);
-        const float* d_u_w = (const float*) (d_u_rows + rows);
+        const int32_t* d_bounds = lb.tab + rows_gpu;
+        const int32_t* d_u_tok = lb.tab + rows_gpu + 2 * lm_entries_max(rows_gpu, G);
+        const int32_t* d_u_off = d_u_tok + rows_gpu;
+        const int32_t* d_u_rows = d_u_off + rows_gpu + lm_entries_max(rows_gpu, G);
+        const float* d_u_w = (const float*) (d_u_rows + rows_gpu);
         ms_host_tables += ms_since(th1);
         // (the entries' last index per expert, for releasing a staged blob's ring slot)
         lm_last_ent.clear();
@@ -9884,6 +10011,52 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         mmq::GatherGroup gg;
         int gg_slots[MMQ_GROUP];
         int gg_nslots = 0, gg_wait = -1;
+        int cpu_h2d_sent = 0;
+        bool cpu_attn_waited = false;
+        // Ping-pong m.Dm (capacity m.T * K tokens = 2 halves of half_cap tokens) so m.copy H2Ds never stall on cs.
+        const int64_t dm_half_cap = std::max<int64_t>(m.T, (m.T * K) / 2);
+        int dm_buf = 0;
+        bool dm_live[2] = {false, false};
+        int64_t dm_t0 = 0, dm_toks = 0;
+        auto flush_dm = [&]() {
+            if (dm_toks <= 0) return;
+            const int b = dm_buf;
+            float* const dst_dm = m.Dm + (size_t) b * (size_t) dm_half_cap * N;
+            cudaEventRecord(lb.ev_cpu_acc_h2d[b], m.copy);
+            cudaStreamWaitEvent(cs, lb.ev_cpu_acc_h2d[b], 0);
+            pt.mark(kPfCombine, cs);
+            add_f32_inplace(lb.acc + (size_t) dm_t0 * N, dst_dm, dm_toks * N, cs);
+            cudaEventRecord(lb.ev_dm_free[b], cs);
+            dm_live[b] = true;
+            dm_buf = b ^ 1;
+            dm_toks = 0;
+        };
+        auto pump_cpu_h2d = [&](bool all_remaining) {
+            if (!cpu_on) return;
+            const int ready = all_remaining ? cur_nc : lm_cpu.cpu_done.load(std::memory_order_acquire);
+            while (cpu_h2d_sent < ready) {
+                if (!cpu_attn_waited) {
+                    cudaStreamWaitEvent(m.copy, lb.ev_attn_done, 0);
+                    cpu_attn_waited = true;
+                }
+                const LmSub& sb = cur_subs[(size_t) cpu_h2d_sent];
+                if (dm_toks > 0 && (dm_toks + sb.T > dm_half_cap || sb.t0 != dm_t0 + dm_toks)) flush_dm();
+                if (dm_toks == 0) {
+                    if (dm_live[dm_buf]) {
+                        cudaStreamWaitEvent(m.copy, lb.ev_dm_free[dm_buf], 0);
+                        dm_live[dm_buf] = false;
+                    }
+                    dm_t0 = sb.t0;
+                }
+                float* const dst_dm = m.Dm + (size_t) dm_buf * (size_t) dm_half_cap * N;
+                cudaMemcpyAsync(dst_dm + (size_t) dm_toks * N, lb.cpu_acc_host + (size_t) sb.t0 * N,
+                                (size_t) sb.T * N * sizeof(float), cudaMemcpyHostToDevice, m.copy);
+                dm_toks += sb.T;
+                ++cpu_h2d_sent;
+                if (dm_toks >= dm_half_cap) flush_dm();
+                if (!all_remaining) break;   // interleave 1 sub-chunk per GPU group so expert blob H2Ds never wait behind >1 sub-chunk
+            }
+        };
         for (size_t j = 0; j < ents.size(); ++j) {
             const int32_t e = ents[j].e;
             const LmGrp& gp = grps[gi];
@@ -9995,6 +10168,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 ++lm_groups;
                 ++lm_groups_fz;
                 ++gi;
+                pump_cpu_h2d(false);
                 core::progress_beat();
                 continue;
             }
@@ -10074,6 +10248,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             ++gi;
             core::progress_beat();
         }
+        if (cpu_on) {
+            const auto twc = Clock::now();
+            if (lm_cpu.coord.joinable()) lm_cpu.coord.join();
+            const double wt_ms = ms_since(twc);
+            lm_cpu_total_wait_ms += wt_ms;
+            lm_cpu_total_compute_ms += lm_cpu.compute_ms;
+            if (core::is_qsa_layer(g, l)) {
+                lm_cpu_qsa_wait_ms += wt_ms;
+                lm_cpu_qsa_compute_ms += lm_cpu.compute_ms;
+            } else {
+                lm_cpu_gdn_wait_ms += wt_ms;
+                lm_cpu_gdn_compute_ms += lm_cpu.compute_ms;
+            }
+            lm_cpu_total_rows += lm_cpu.rows_done;
+            const bool aborted = lm_cpu.abort.load(std::memory_order_acquire);
+            if (lm_cpu.pool_held) {
+                g_cpu_pool_busy.store(false, std::memory_order_release);
+                lm_cpu.pool_held = false;
+            }
+            lm_cpu.active = false;
+            if (aborted) {
+                err = "prefill (layer-major): CPU hybrid MoE worker failed";
+                return false;
+            }
+            pump_cpu_h2d(true);
+            flush_dm();
+        }
         ms_experts += ms_since(th0);
         return true;
     };
@@ -10128,7 +10329,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (l < LE && !lm_prefetch(l)) return false;
             // Pre-stage first P=16 non-resident pinned experts onto m.copy while attention halves run
             lm_n_pre = 0;
-            if (l < LE && lb.r_dev && m.src != nullptr && lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0)) {
+            const bool lm_fz_l = l < LE && lb.r_dev && m.src != nullptr && lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);
+            if (lm_fz_l) {
                 lm_pre_slot.assign((size_t) NEr, -1);
                 constexpr int kPreStage = 16;
                 const size_t bsz = (size_t) lay.blob_bytes(l);
@@ -10147,6 +10349,158 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++stats_.experts_streamed;
                     ++lm_streamed;
                     lm_bytes += (uint64_t) bsz;
+                }
+            }
+            // R34 P1: Launch sub-chunk pipelined CPU AVX-512 VNNI coordinator for non-resident pinned experts
+            lm_cpu.stop();
+            if (lm_cpu_bufs_ok && lm_fz_l && nc >= 1 && nc <= Impl::LmBufs::kLmCpuMaxSubs && Sn >= 2048 && K >= 2 && lay.native) {
+                const auto& f_l = lay.fmt[(size_t) l];
+                const double share_l = core::is_qsa_layer(g, l) ? lm_cpu_share_qsa : lm_cpu_share_gdn;
+                if (share_l > 0.0 && strata::kernels::cpu::iq512_xa_supported(f_l.gu_type, f_l.d_type)) {
+                    std::vector<int32_t> cands;
+                    cands.reserve((size_t) NEr);
+                    for (int32_t e = 0; e < NEr; ++e) {
+                        if (m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0) continue;
+                        if (lm_pre_slot[(size_t) e] >= 0) continue;
+                        if (!m.src->pinned(l, e)) continue;
+                        if (m.src->blob_stable(l, e) == nullptr) continue;
+                        cands.push_back(e);
+                    }
+                    const int total_nonres = lm_n_pre + (int) cands.size();
+                    const int want_cpu = std::min((int) cands.size(), (int) std::llround(share_l * (double) total_nonres));
+                    bool expect_free = false;
+                    if (want_cpu > 0 && g_cpu_pool_busy.compare_exchange_strong(expect_free, true, std::memory_order_acq_rel)) {
+                        lm_cpu.pool_held = true;
+                        std::fill(lm_cpu.mask.begin(), lm_cpu.mask.end(), 0);
+                        std::fill(lm_cpu.blobs.begin(), lm_cpu.blobs.end(), nullptr);
+                        for (int idx = (int) cands.size() - want_cpu; idx < (int) cands.size(); ++idx) {
+                            const int32_t e = cands[(size_t) idx];
+                            lm_cpu.mask[(size_t) e] = 1;
+                            lm_cpu.blobs[(size_t) e] = m.src->blob_stable(l, e);
+                        }
+                        lm_cpu.d2h_enqueued.store(0, std::memory_order_relaxed);
+                        lm_cpu.cpu_done.store(0, std::memory_order_relaxed);
+                        lm_cpu.abort.store(false, std::memory_order_relaxed);
+                        lm_cpu.compute_ms = 0.0;
+                        lm_cpu.rows_done = 0;
+                        lm_cpu.active = true;
+                        const int dev_id = m.device;
+                        const size_t xa_row_bytes = fused::act_bytes(1, N);
+                        const int wave = lm_cpu_wave_subs;
+                        lm_cpu.coord = std::thread([&, l, Sn, nc, dev_id, xa_row_bytes, f_l, wave]() {
+                            if (dev_id >= 0) cudaSetDevice(dev_id);
+                            struct CpuJob { int32_t e; int off; int nt; };
+                            std::vector<CpuJob> jobs;
+                            std::vector<int32_t> j_tok;
+                            std::vector<float> j_w;
+                            std::vector<int32_t> c_cnt((size_t) NEr), c_off((size_t) NEr + 1), c_fill((size_t) NEr);
+                            for (int c0 = 0, wi = 0; c0 < (int) nc; ++wi) {
+                                int step = wave;
+                                if (step <= 0) {
+                                    // Taper schedule: bigger waves early/mid (fewer weight unpacks), tiny 1-subchunk tail at end
+                                    // For nc=16: [2, 4, 3, 3, 2, 1, 1] -> 7 waves, 93.75% done before last sub-chunk finishes attn.
+                                    const int rem = (int) nc - c0;
+                                    if (rem <= 2) step = 1;
+                                    else if (wi == 0) step = std::min(2, rem);
+                                    else if (rem >= 10) step = 4;
+                                    else if (rem >= 6) step = 3;
+                                    else step = 2;
+                                }
+                                const int c1 = std::min((int) nc, c0 + step);
+                                {
+                                    std::unique_lock<std::mutex> lk(lm_cpu.mu);
+                                    lm_cpu.cv.wait(lk, [&] {
+                                        return lm_cpu.abort.load(std::memory_order_acquire) ||
+                                               lm_cpu.d2h_enqueued.load(std::memory_order_acquire) >= c1;
+                                    });
+                                    if (lm_cpu.abort.load(std::memory_order_acquire)) return;
+                                }
+                                if (cudaEventSynchronize(lb.ev_sub_d2h[c1 - 1]) != cudaSuccess) {
+                                    lm_cpu.abort.store(true, std::memory_order_release);
+                                    return;
+                                }
+                                const auto tc0 = Clock::now();
+                                const int64_t t0_s = subs[(size_t) c0].t0;
+                                const int64_t T_s = (subs[(size_t) (c1 - 1)].t0 + subs[(size_t) (c1 - 1)].T) - t0_s;
+                                float* const acc_sub = lb.cpu_acc_host + (size_t) t0_s * N;
+                                const uint8_t* const xa_sub = lb.cpu_xa_host + fused::act_bytes(t0_s, N);
+                                const int zero_chunks = std::max(1, cpu_pool_->workers() * 2);
+                                struct ZeroCtx { float* base; int64_t total; int chunks; } zctx{acc_sub, T_s * N, zero_chunks};
+                                cpu_pool_->run_range(zero_chunks, [](void* vp, int idx) {
+                                    const auto* z = static_cast<const ZeroCtx*>(vp);
+                                    const int64_t i0 = (z->total * idx) / z->chunks;
+                                    const int64_t i1 = (z->total * (idx + 1)) / z->chunks;
+                                    if (i1 > i0) std::memset(z->base + i0, 0, (size_t) (i1 - i0) * sizeof(float));
+                                }, &zctx);
+                                const int32_t* ids_sub = lb.idsw_host + t0_s * K;
+                                const float* w_sub = reinterpret_cast<const float*>(lb.idsw_host + Sn * K) + t0_s * K;
+                                const int64_t sub_rows = T_s * K;
+                                std::fill(c_cnt.begin(), c_cnt.end(), 0);
+                                for (int64_t i = 0; i < sub_rows; ++i) {
+                                    const int32_t e = ids_sub[i];
+                                    if ((uint32_t) e < (uint32_t) NEr && lm_cpu.mask[(size_t) e]) ++c_cnt[(size_t) e];
+                                }
+                                int32_t tot_cpu_rows = 0;
+                                for (int32_t e = 0; e < NEr; ++e) {
+                                    c_off[(size_t) e] = tot_cpu_rows;
+                                    c_fill[(size_t) e] = tot_cpu_rows;
+                                    tot_cpu_rows += c_cnt[(size_t) e];
+                                }
+                                c_off[(size_t) NEr] = tot_cpu_rows;
+                                if (tot_cpu_rows > 0) {
+                                    j_tok.resize((size_t) tot_cpu_rows);
+                                    j_w.resize((size_t) tot_cpu_rows);
+                                    for (int64_t i = 0; i < sub_rows; ++i) {
+                                        const int32_t e = ids_sub[i];
+                                        if ((uint32_t) e < (uint32_t) NEr && lm_cpu.mask[(size_t) e]) {
+                                            const int32_t p = c_fill[(size_t) e]++;
+                                            j_tok[(size_t) p] = (int32_t) (i / K);
+                                            j_w[(size_t) p] = w_sub[i];
+                                        }
+                                    }
+                                    jobs.clear();
+                                    constexpr int kJobTok = 128;
+                                    for (int32_t e = 0; e < NEr; ++e) {
+                                        const int cnt_e = c_cnt[(size_t) e];
+                                        if (cnt_e == 0) continue;
+                                        const int base_p = c_off[(size_t) e];
+                                        for (int r = 0; r < cnt_e; r += kJobTok)
+                                            jobs.push_back({e, base_p + r, std::min(kJobTok, cnt_e - r)});
+                                    }
+                                    std::sort(jobs.begin(), jobs.end(), [](const CpuJob& a, const CpuJob& b) { return a.nt > b.nt; });
+                                    const int n_str = (int) ((T_s + 15) / 16);
+                                    for (int s_i = 0; s_i < n_str; ++s_i)
+                                        lm_cpu_locks[(size_t) s_i].clear(std::memory_order_relaxed);
+                                    struct RunCtx {
+                                        const CpuJob* jobs;
+                                        const uint8_t* const* blobs;
+                                        const int32_t* tok;
+                                        const float* w;
+                                        const uint8_t* xa_sub;
+                                        size_t xa_row_bytes;
+                                        float* acc_sub;
+                                        std::atomic_flag* locks;
+                                        const strata::kernels::cpu::NativeFmt* f;
+                                    } rctx{jobs.data(), lm_cpu.blobs.data(), j_tok.data(), j_w.data(),
+                                           xa_sub, xa_row_bytes, acc_sub, lm_cpu_locks.get(), &f_l};
+                                    cpu_pool_->run_range((int) jobs.size(), [](void* vp, int idx) {
+                                        const auto* rc = static_cast<const RunCtx*>(vp);
+                                        const CpuJob& jb = rc->jobs[idx];
+                                        strata::kernels::cpu::iq512_xa_expert_acc(
+                                            rc->f->gu_type, rc->f->d_type, (int) rc->f->n_embd, (int) rc->f->n_ff,
+                                            rc->blobs[jb.e], rc->f->gu_row, rc->f->up_off, rc->f->down_off, rc->f->d_row,
+                                            rc->xa_sub, rc->xa_row_bytes,
+                                            rc->tok + jb.off, rc->w + jb.off, jb.nt,
+                                            rc->acc_sub, rc->locks);
+                                    }, &rctx);
+                                    lm_cpu.rows_done += tot_cpu_rows;
+                                }
+                                lm_cpu.compute_ms += ms_since(tc0);
+                                lm_cpu.cpu_done.store(c1, std::memory_order_release);
+                                c0 = c1;
+                            }
+                        });
+                    }
                 }
             }
             // host mode: sub-chunk c's rows go up on the copy stream into buffer c % 2 (issued one sub-chunk ahead)
@@ -10867,7 +11221,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfRouter, cs);
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                         route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
-                        if (c + 1 == nc && lb.r_dev && !pt.on && lb.ev_route != nullptr && lb.ev_idsw_d2h != nullptr) {
+                        if (lm_cpu.active) {
+                            cudaEventRecord(lb.ev_sub_ready[c], cs);
+                            cudaStreamWaitEvent(m.copy, lb.ev_sub_ready[c], 0);
+                            cudaMemcpyAsync(lb.idsw_host + t0 * K, lb.ids + t0 * K, (size_t) (T * K) * 4, cudaMemcpyDeviceToHost, m.copy);
+                            cudaMemcpyAsync(lb.idsw_host + Sn * K + t0 * K, lb.w + t0 * K, (size_t) (T * K) * 4, cudaMemcpyDeviceToHost, m.copy);
+                            const size_t xa_off = fused::act_bytes(t0, N);
+                            const size_t xa_sz = fused::act_bytes(T, N);
+                            cudaMemcpyAsync(lb.cpu_xa_host + xa_off, lb.xa + xa_off, xa_sz, cudaMemcpyDeviceToHost, m.copy);
+                            cudaEventRecord(lb.ev_sub_d2h[c], m.copy);
+                            {
+                                std::lock_guard<std::mutex> lk(lm_cpu.mu);
+                                lm_cpu.d2h_enqueued.store((int) c + 1, std::memory_order_release);
+                            }
+                            lm_cpu.cv.notify_one();
+                        } else if (c + 1 == nc && lb.r_dev && !pt.on && lb.ev_route != nullptr && lb.ev_idsw_d2h != nullptr) {
                             const size_t rbytes = (size_t) (Sn * K) * 4;
                             cudaEventRecord(lb.ev_route, cs);
                             cudaStreamWaitEvent(m.copy, lb.ev_route, 0);
@@ -10935,9 +11303,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     cudaEventRecord(lb.ev_out[c & 1], m.copy);
                 }
             }
+            if (lm_cpu.active) cudaEventRecord(lb.ev_attn_done, cs);
             ms_attn += ms_since(ta);
             if (l == LE) break;
-            if (!lm_experts(l, Sn, idsw_async)) return false;
+            if (!lm_experts(l, Sn, idsw_async, subs)) return false;
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on && tap_super_rows > 0) {   // every layer of the super-chunk is done: its tapped rows, in position order (DF-08)
@@ -10991,6 +11360,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                  lb.r_dev ? "VRAM" : "pinned RAM", (long long) lb.free_mib,
                  (long long) lm_streamed, (double) lm_bytes / 1e6, (long long) lm_resident, (long long) lm_groups,
                  (long long) lm_groups_f16, (long long) lm_groups_fz, ms_since(t_start), ms_attn, ms_experts, ms_wait_a, ms_host_tables);
+    if (lm_cpu_total_rows > 0) {
+        std::fprintf(stderr, "strata prefill: layer-major CPU hybrid (share=%.2f/%.2f wave=%d): %lld of %lld routed rows (%.1f%%), "
+                             "cpu_compute %.0f ms (gdn %.0f qsa %.0f), host_wait_cpu %.0f ms (gdn %.0f qsa %.0f)\n",
+                     lm_cpu_share_gdn, lm_cpu_share_qsa, lm_cpu_wave_subs, (long long) lm_cpu_total_rows, (long long) lm_routed_total_rows,
+                     lm_routed_total_rows > 0 ? 100.0 * (double) lm_cpu_total_rows / (double) lm_routed_total_rows : 0.0,
+                     lm_cpu_total_compute_ms, lm_cpu_gdn_compute_ms, lm_cpu_qsa_compute_ms,
+                     lm_cpu_total_wait_ms, lm_cpu_gdn_wait_ms, lm_cpu_qsa_wait_ms);
+    }
     if (pt.on) {
         pt.fold();
         double total = 0.0;

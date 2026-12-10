@@ -118,6 +118,11 @@ void iq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float
 }
 bool iq512_gather_on() noexcept { return false; }
 bool iq512x_supported(int) noexcept { return false; }
+void iq512_xa_expert_acc(int, int, int, int, const uint8_t*, size_t, size_t, size_t, size_t,
+                         const uint8_t*, size_t, const int32_t*, const float*, int,
+                         float*, std::atomic_flag*) {
+    unsupported("the AVX-512 xa i-quant expert kernel");
+}
 void iq512x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-512 exact i-quant kernel");
 }

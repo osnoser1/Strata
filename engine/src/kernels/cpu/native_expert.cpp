@@ -297,6 +297,10 @@ bool i8_cpu_avx512_supported(int gu_type, int d_type) noexcept {
            (d_type == 8 || d_type == 12 || d_type == 13 || d_type == 14);
 }
 
+bool iq512_xa_supported(int gu_type, int d_type) noexcept {
+    return cpu_avx512_ok() && iq512_supported(gu_type) && iq512_supported(d_type);
+}
+
 namespace {
 // BW-4 (0.2.17): the AVX-512 VNNI rows of UD-Q4_K_XL's Q4_K gate/up and Q5_1 / Q8_0 down (kq_avx512.cpp) are the AVX2 contract's one-token dot bit for bit.  They are
 // checked once per type against this build's dot (the quant layer's, or ggml-cpu's) on synthetic blocks - odd and even block counts, 1 to 13 tokens, the SwiGLU of the gate/up

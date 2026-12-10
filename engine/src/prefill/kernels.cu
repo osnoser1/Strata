@@ -4347,6 +4347,18 @@ __global__ void copy_f4_kernel(float4* __restrict__ dst, const float4* __restric
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
         dst[i] = src[i];
 }
+__global__ void add_f4_inplace_kernel(float4* __restrict__ dst, const float4* __restrict__ src, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        float4 d = dst[i];
+        const float4 s = src[i];
+        d.x += s.x; d.y += s.y; d.z += s.z; d.w += s.w;
+        dst[i] = d;
+    }
+}
+__global__ void add_f1_inplace_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] += src[i];
+}
 }  // namespace
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -4354,6 +4366,13 @@ void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     if (n4 > 0) copy_f4_kernel<<<(unsigned) b, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const float4*) src, n4);
     if (n % 4) copy_i32((int32_t*) dst + n4 * 4, (const int32_t*) src + n4 * 4, n % 4, stream);
     check("copy_f32_wide");
+}
+void add_f32_inplace(float* dst, const float* src, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int64_t n4 = n / 4, b = std::min<int64_t>((n4 + 255) / 256, 4096);
+    if (n4 > 0) add_f4_inplace_kernel<<<(unsigned) b, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const float4*) src, n4);
+    if (n % 4) add_f1_inplace_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(dst + n4 * 4, src + n4 * 4, n % 4);
+    check("add_f32_inplace");
 }
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
