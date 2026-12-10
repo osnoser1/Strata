@@ -64,6 +64,12 @@ inline __m512i scales4(int s0, int s1, int s2, int s3) {
     return _mm512_permutexvar_epi16(idx, _mm512_set1_epi64((long long) packed));
 }
 
+// Fast 2-scale broadcast (lanes 0-15 -> sa, lanes 16-31 -> sb): avoids GPR packing + vpermw for IQ2_XXS/IQ3_XXS/IQ3_S/IQ4_XS.
+inline __m512i scales2(int sa, int sb) {
+    return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16((short) sa)),
+                              _mm256_set1_epi16((short) sb), 1);
+}
+
 // ---- per format: 64 values (chunk j of a 256-value block) -> grid magnitudes, sign mask, scales
 template <int TY> struct Fmt;
 
@@ -84,7 +90,7 @@ template <> struct Fmt<16> {   // IQ2_XXS: d, qs[32] u16
                            ((uint64_t) ksigns_iq2xs[(b1 >> 14) & 127] << 48) | ((uint64_t) ksigns_iq2xs[(b1 >> 21) & 127] << 56);
         m = _cvtu64_mask64(s);
         const int sa = 2 * (int) (a1 >> 28) + 1, sb = 2 * (int) (b1 >> 28) + 1;
-        sc = scales4(sa, sa, sb, sb);
+        sc = scales2(sa, sb);
     }
 };
 
@@ -147,7 +153,7 @@ template <> struct Fmt<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-
                            ((uint64_t) ksigns_iq2xs[(c >> 14) & 127] << 48) | ((uint64_t) ksigns_iq2xs[(c >> 21) & 127] << 56);
         m = _cvtu64_mask64(s);
         const int sa = 2 * (int) (a >> 28) + 1, sb = 2 * (int) (c >> 28) + 1;
-        sc = scales4(sa, sa, sb, sb);
+        sc = scales2(sa, sb);
     }
 };
 
@@ -172,7 +178,7 @@ template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
         m = _cvtu64_mask64(u64(b + 74 + 8 * j));
         const uint8_t s = b[106 + j];
         const int sa = 2 * (s & 15) + 1, sb = 2 * (s >> 4) + 1;
-        sc = scales4(sa, sa, sb, sb);
+        sc = scales2(sa, sb);
     }
 };
 
@@ -198,7 +204,7 @@ template <> struct Fmt<23> {
         const uint16_t sh = (uint16_t) (u16(b + 2) >> (4 * j));
         const int ls0 = ((sl & 0x0f) | ((sh << 4) & 0x30)) - 32;
         const int ls1 = ((sl >> 4) | ((sh << 2) & 0x30)) - 32;
-        sc = scales4(ls0, ls0, ls1, ls1);
+        sc = scales2(ls0, ls1);
     }
 };
 
@@ -350,7 +356,7 @@ template <> struct FmtX<16> : Fmt<16> {
                              (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
         m = sign_mask_from_idx(sign_idx_xxs(a1, b1));
         const int sa = 2 * (int) (a1 >> 28) + 1, sb = 2 * (int) (b1 >> 28) + 1;
-        sc = scales4(sa, sa, sb, sb);
+        sc = scales2(sa, sb);
     }
 };
 template <> struct FmtX<17> : Fmt<17> {
@@ -379,7 +385,7 @@ template <> struct FmtX<18> : Fmt<18> {
         const uint32_t a = u32(b + 2 + 64 + 8 * j), c = u32(b + 2 + 64 + 8 * j + 4);
         m = sign_mask_from_idx(sign_idx_xxs(a, c));
         const int sa = 2 * (int) (a >> 28) + 1, sb = 2 * (int) (c >> 28) + 1;
-        sc = scales4(sa, sa, sb, sb);
+        sc = scales2(sa, sb);
     }
 };
 
@@ -709,6 +715,27 @@ void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void
 // rounding only.  The sign masks of IQ2_XXS / IQ2_XS / IQ3_XXS come from VPOPCNTDQ (FmtX).
 namespace {
 
+// AVX-512 16-wide silu(g) * u = (g * u) / (1 + exp(-g)) with non-finite masked to 0 (<= 1 ULP vs std::exp).
+inline __m512 silu_mul_512(__m512 g, __m512 u) noexcept {
+    const __m512 x = _mm512_max_ps(_mm512_set1_ps(-88.37626266f),
+                                   _mm512_min_ps(_mm512_set1_ps(88.37626266f), _mm512_sub_ps(_mm512_setzero_ps(), g)));
+    const __m512 z = _mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f));
+    const __m512 n = _mm512_roundscale_ps(z, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125f), x);
+    r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187045e-6f), r);
+    __m512 p = _mm512_set1_ps(1.38888889e-3f);   // 1/720
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.33333333e-3f));   // 1/120
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.16666667e-2f));   // 1/24
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.66666667e-1f));   // 1/6
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    const __m512 ex = _mm512_scalef_ps(p, n);
+    const __m512 hv = _mm512_div_ps(_mm512_mul_ps(g, u), _mm512_add_ps(_mm512_set1_ps(1.0f), ex));
+    const __mmask16 bad = _mm512_fpclass_ps_mask(hv, 0x99);   // QNaN | SNaN | +Inf | -Inf
+    return _mm512_mask_mov_ps(hv, bad, _mm512_setzero_ps());
+}
+
 template <int TY, int NT>
 void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff, int r0, int r1) {
     const block_q8_K* y[NT];
@@ -876,8 +903,9 @@ void q50_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* co
 // Produces 0-ULP bitwise identical sub-block dot products vs GPU native_kernel (mma.sync m16n8k32 / m16n8k16).
 namespace {
 
-constexpr int kXaMaxBatch = 128;
+constexpr int kXaMaxBatch = 256;
 constexpr int kXaSbTile = 32;   // 4 super-blocks = 32 sub-blocks = 16 KiB weights in L1-D
+constexpr int kXaDownStrip = 512;  // output-row strip for down projection (L2-resident dm_local)
 
 template <int TY> constexpr bool xa_k16() { return TY == 17 || TY == 22; }
 
@@ -1016,27 +1044,6 @@ inline void xa_unpack_tile(const uint8_t* w_base, size_t row_bytes, int r0, int 
             transpose16x16_u32_store(raw_v, wcols[s0], wcols[s1]);
         }
     }
-}
-
-// AVX-512 16-wide silu(g) * u = (g * u) / (1 + exp(-g)) with non-finite masked to 0 (<= 1 ULP vs std::exp).
-inline __m512 silu_mul_512(__m512 g, __m512 u) noexcept {
-    const __m512 x = _mm512_max_ps(_mm512_set1_ps(-88.37626266f),
-                                   _mm512_min_ps(_mm512_set1_ps(88.37626266f), _mm512_sub_ps(_mm512_setzero_ps(), g)));
-    const __m512 z = _mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f));
-    const __m512 n = _mm512_roundscale_ps(z, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125f), x);
-    r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187045e-6f), r);
-    __m512 p = _mm512_set1_ps(1.38888889e-3f);   // 1/720
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.33333333e-3f));   // 1/120
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.16666667e-2f));   // 1/24
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.66666667e-1f));   // 1/6
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
-    const __m512 ex = _mm512_scalef_ps(p, n);
-    const __m512 hv = _mm512_div_ps(_mm512_mul_ps(g, u), _mm512_add_ps(_mm512_set1_ps(1.0f), ex));
-    const __mmask16 bad = _mm512_fpclass_ps_mask(hv, 0x99);   // QNaN | SNaN | +Inf | -Inf
-    return _mm512_mask_mov_ps(hv, bad, _mm512_setzero_ps());
 }
 
 template <int TY, typename WriteOut>
@@ -1246,7 +1253,7 @@ inline void xa_proj_16rows(int type, const uint8_t* w_base, size_t row_bytes, in
 
 struct XaScratch {
     std::vector<int32_t> act_q, h_q;
-    std::vector<float> act_dx, h_dx, dm_local;
+    std::vector<float> act_dx, h_dx, dm_local, buf_pool;
     std::vector<int32_t> act_sum32, act_sum0, act_sum1;
     std::vector<int32_t> h_sum32, h_sum0, h_sum1;
 };
@@ -1280,12 +1287,17 @@ void iq512_xa_expert_acc(int gu_type, int d_type, int n_embd, int n_ff, const ui
         sc.h_sum0.resize(max_d_sb);
         sc.h_sum1.resize(max_d_sb);
     }
-    const size_t dm_need = (size_t) kXaMaxBatch * (size_t) n_embd;
+    const int down_strip = n_embd < kXaDownStrip ? n_embd : kXaDownStrip;
+    const size_t dm_need = (size_t) kXaMaxBatch * (size_t) down_strip;
     if (sc.dm_local.size() < dm_need) sc.dm_local.resize(dm_need);
-
-    alignas(64) float acc_buf[kXaMaxBatch * 16];
-    alignas(64) float g0_buf[kXaMaxBatch * 16], u0_buf[kXaMaxBatch * 16];
-    alignas(64) float g1_buf[kXaMaxBatch * 16], u1_buf[kXaMaxBatch * 16];
+    constexpr size_t kBufFloats = (size_t) kXaMaxBatch * 16u;
+    if (sc.buf_pool.size() < 5u * kBufFloats + 16u) sc.buf_pool.resize(5u * kBufFloats + 16u);
+    float* const pool_al = reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(sc.buf_pool.data()) + 63u) & ~uintptr_t(63));
+    float* const acc_buf = pool_al;
+    float* const g0_buf  = pool_al + 1u * kBufFloats;
+    float* const u0_buf  = pool_al + 2u * kBufFloats;
+    float* const g1_buf  = pool_al + 3u * kBufFloats;
+    float* const u1_buf  = pool_al + 4u * kBufFloats;
 
     const uint8_t* gate_w = blob;
     const uint8_t* up_w = blob + up_off;
@@ -1382,42 +1394,43 @@ void iq512_xa_expert_acc(int gu_type, int d_type, int n_embd, int n_ff, const ui
             }
         }
 
-        // ---- Down projection into L2-resident dm_local[nb, n_embd]
-        for (int r0 = 0; r0 < n_embd; r0 += 16) {
-            const int cnt = (n_embd - r0) < 16 ? (n_embd - r0) : 16;
-            xa_proj_16rows(d_type, down_w, d_row, r0, cnt, n_sb_d, sc.h_q.data(), nb,
-                           sc.h_dx.data(), sc.h_sum32.data(), sc.h_sum0.data(), sc.h_sum1.data(),
-                           acc_buf, vp,
-                           [&](int t, __m512 v, int nout) noexcept {
-                               float* dst = sc.dm_local.data() + (size_t) t * (size_t) n_embd + (size_t) r0;
-                               if (nout == 16) _mm512_storeu_ps(dst, v);
-                               else {
-                                   alignas(64) float tmp[16];
-                                   _mm512_store_ps(tmp, v);
-                                   std::memcpy(dst, tmp, (size_t) nout * sizeof(float));
-                               }
-                           });
-        }
-
-        // ---- Weighted scatter-add into acc_base guarded by per-16-token stripe spinlocks
-        for (int t = 0; t < nb; ++t) {
-            const int32_t tok = local_tok[b0 + t];
-            const __m512 wv = _mm512_set1_ps(local_w[b0 + t]);
-            const float* src = sc.dm_local.data() + (size_t) t * (size_t) n_embd;
-            float* dst = acc_base + (size_t) tok * (size_t) n_embd;
-            std::atomic_flag& lk = stripe_locks[tok >> 4];
-            while (lk.test_and_set(std::memory_order_acquire)) { _mm_pause(); }
-            int c = 0;
-            for (; c + 64 <= n_embd; c += 64) {
-                _mm512_storeu_ps(dst + c + 0,  _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c + 0),  _mm512_loadu_ps(dst + c + 0)));
-                _mm512_storeu_ps(dst + c + 16, _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c + 16), _mm512_loadu_ps(dst + c + 16)));
-                _mm512_storeu_ps(dst + c + 32, _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c + 32), _mm512_loadu_ps(dst + c + 32)));
-                _mm512_storeu_ps(dst + c + 48, _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c + 48), _mm512_loadu_ps(dst + c + 48)));
+        // ---- Down projection + weighted scatter-add tiled in L2-resident output-row strips (<= 512 cols)
+        for (int r_base = 0; r_base < n_embd; r_base += down_strip) {
+            const int strip_n = (n_embd - r_base) < down_strip ? (n_embd - r_base) : down_strip;
+            for (int r_off = 0; r_off < strip_n; r_off += 16) {
+                const int cnt = (strip_n - r_off) < 16 ? (strip_n - r_off) : 16;
+                xa_proj_16rows(d_type, down_w, d_row, r_base + r_off, cnt, n_sb_d, sc.h_q.data(), nb,
+                               sc.h_dx.data(), sc.h_sum32.data(), sc.h_sum0.data(), sc.h_sum1.data(),
+                               acc_buf, vp,
+                               [&](int t, __m512 v, int nout) noexcept {
+                                   float* dst = sc.dm_local.data() + (size_t) t * (size_t) strip_n + (size_t) r_off;
+                                   if (nout == 16) _mm512_storeu_ps(dst, v);
+                                   else {
+                                       alignas(64) float tmp[16];
+                                       _mm512_store_ps(tmp, v);
+                                       std::memcpy(dst, tmp, (size_t) nout * sizeof(float));
+                                   }
+                               });
             }
-            for (; c + 16 <= n_embd; c += 16)
-                _mm512_storeu_ps(dst + c, _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c), _mm512_loadu_ps(dst + c)));
-            for (; c < n_embd; ++c) dst[c] = std::fma(local_w[b0 + t], src[c], dst[c]);
-            lk.clear(std::memory_order_release);
+            for (int t = 0; t < nb; ++t) {
+                const int32_t tok = local_tok[b0 + t];
+                const __m512 wv = _mm512_set1_ps(local_w[b0 + t]);
+                const float* src = sc.dm_local.data() + (size_t) t * (size_t) strip_n;
+                float* dst = acc_base + (size_t) tok * (size_t) n_embd + (size_t) r_base;
+                std::atomic_flag& lk = stripe_locks[tok >> 4];
+                while (lk.test_and_set(std::memory_order_acquire)) { _mm_pause(); }
+                int c = 0;
+                for (; c + 64 <= strip_n; c += 64) {
+                    _mm512_storeu_ps(dst + c + 0,  _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c + 0),  _mm512_loadu_ps(dst + c + 0)));
+                    _mm512_storeu_ps(dst + c + 16, _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c + 16), _mm512_loadu_ps(dst + c + 16)));
+                    _mm512_storeu_ps(dst + c + 32, _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c + 32), _mm512_loadu_ps(dst + c + 32)));
+                    _mm512_storeu_ps(dst + c + 48, _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c + 48), _mm512_loadu_ps(dst + c + 48)));
+                }
+                for (; c + 16 <= strip_n; c += 16)
+                    _mm512_storeu_ps(dst + c, _mm512_fmadd_ps(wv, _mm512_loadu_ps(src + c), _mm512_loadu_ps(dst + c)));
+                for (; c < strip_n; ++c) dst[c] = std::fma(local_w[b0 + t], src[c], dst[c]);
+                lk.clear(std::memory_order_release);
+            }
         }
     }
 }
