@@ -54,6 +54,14 @@ static_assert(kTcScanSmemSplit == 97808, "gdn_tc.cuh: the split shared-memory pl
 // + the fused output norm's partial sums of squares [GTC_CW warps][GCH tokens] (SPLIT only): 98,832 B
 constexpr size_t kTcScanSmemSplitNorm = kTcScanSmemSplit + GTC_CW * GCH * 4;
 static_assert(kTcScanSmemSplitNorm == 98832, "gdn_tc.cuh: the split + norm shared-memory plan");
+// R33 (P7b): when NP < 3, ql (17,408 B) and pl (2,560 B) are never read/written -> strip 19,968 B SMEM (98.8 -> 78.9 KB, +20 KB L1).
+template <int NP>
+constexpr size_t kTcScanSmemSplitNP =
+    2 * ((NP == 3 ? 4 : 3) * GCH * GTC_KP * 2 + GCH * 16) + GCH * GTC_VP * 4 + (NP == 3 ? 4 : 3) * GCH * GTC_PP * 2 + 16;
+template <int NP>
+constexpr size_t kTcScanSmemSplitNormNP = kTcScanSmemSplitNP<NP> + GTC_CW * GCH * 4;
+static_assert(kTcScanSmemSplitNP<3> == kTcScanSmemSplit && kTcScanSmemSplitNormNP<3> == kTcScanSmemSplitNorm);
+static_assert(kTcScanSmemSplitNormNP<2> == 78864, "gdn_tc.cuh: NP=2 split+norm SMEM plan");
 // 8-column-per-warp transposed split plan (16 warps a head, NTL tiles of GTC_CW8 / NTL warps): at NTL = 4, 4 x HV blocks
 // of 4 warps (128 threads, 32 columns a block) fill all 4 SM sub-partitions on 128 SMs (512 active TC pipes vs 256 for
 // NTL = 2 or 2-warp NTL = 4).  v only stages S / NTL columns (+ 8 float pad for 16-B cp.async and 0-conflict LDS.64),
@@ -480,7 +488,8 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                    const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                    const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T,
                    const float* __restrict__ zg = nullptr, const float* __restrict__ gamma = nullptr, float eps = 0.0f,
-                   uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0) {
+                   uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0,
+                   const float* __restrict__ z_ws = nullptr, const float* __restrict__ z_xs = nullptr) {
     // NORM (SPLIT only): the output norm of gdn_out_norm_kernel fused: the scan writes the FP16 y16 = o rsqrt(mean(o^2) + eps) gamma
     // sigmoid(z) itself (the sums of squares across the block's 8 warps through shared memory), and not the FP32 o: one pass less
     // over the 24 KB-a-token output.  Another summation order than the kernel's 4 partials (not bitwise).
@@ -491,18 +500,19 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
     static_assert(!NORM || NTL == 1, "gdn_tc_scan_kernel: the fused output norm needs a whole head in a block");
     static_assert(GTC_CW % NTL == 0, "gdn_tc_scan_kernel: tiles of whole warps");
     constexpr int NT = (GTC_CW / NTL) * 32;
+    constexpr bool kNeedQL = (NP == 3);
     extern __shared__ __align__(16) unsigned char gtc_sm[];
     uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [2][GCH][GTC_KP]  f16 of k x 2^8 (hi)
     uint16_t* kl = kh + 2 * GCH * GTC_KP;                               // [2][GCH][GTC_KP]  what hi left out (lo)
     uint16_t* qh = kl + 2 * GCH * GTC_KP;                               // q likewise
-    uint16_t* ql = qh + 2 * GCH * GTC_KP;
+    uint16_t* ql = kNeedQL ? (qh + 2 * GCH * GTC_KP) : qh;              // unused when NP < 3
     constexpr int NV = SPLIT ? 1 : 2;                                   // buffers of v, T and P
-    float* sv = reinterpret_cast<float*>(ql + 2 * GCH * GTC_KP);        // [NV][GCH][GTC_VP]  v
+    float* sv = reinterpret_cast<float*>(qh + (kNeedQL ? 4 : 2) * GCH * GTC_KP);   // [NV][GCH][GTC_VP]  v
     uint16_t* th = reinterpret_cast<uint16_t*>(sv + NV * GCH * GTC_VP); // [NV][GCH][GTC_PP]  T x 2^et hi / lo
     uint16_t* tl = th + NV * GCH * GTC_PP;
     uint16_t* ph = tl + NV * GCH * GTC_PP;                              // [NV][GCH][GTC_PP]  P x 2^8 hi / lo
-    uint16_t* pl = ph + NV * GCH * GTC_PP;
-    float4* sc = reinterpret_cast<float4*>(pl + NV * GCH * GTC_PP);     // [2][GCH]  (beta, exp(gamma), exp(gL - gamma), gamma)
+    uint16_t* pl = kNeedQL ? (ph + NV * GCH * GTC_PP) : ph;             // unused when NP < 3
+    float4* sc = reinterpret_cast<float4*>(ph + (kNeedQL ? 2 * NV : NV) * GCH * GTC_PP);   // [2][GCH]  (beta, exp(gamma), exp(gL - gamma), gamma)
     float* ste = reinterpret_cast<float*>(sc + 2 * GCH);                // [2]  2^-et
     float* rss = ste + 2;                                               // NORM: [GTC_CW][GCH]  partial sums of squares
     const int vh = blockIdx.x / NTL, qhd = vh % HK, cb = (blockIdx.x % NTL) * (S / NTL);   // the tile's first column
@@ -640,12 +650,21 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         float zr[4][4] = {}, gm2[2] = {};
         if constexpr (NORM) {
             // the z values and gamma of this lane's elements are loaded now, so that their latency is spent in the barrier below
+            const float zws0 = z_ws != nullptr ? z_ws[(size_t) vh * S + c0 + gid] : 1.0f;
+            const float zws1 = z_ws != nullptr ? z_ws[(size_t) vh * S + c0 + gid + 8] : 1.0f;
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt)
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const int t = 8 * nt + 2 * tig + (q & 1);
-                    if (t < n) zr[nt][q] = zg[(c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1)];
+                    if (t < n) {
+                        const size_t zidx = (size_t) (c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1);
+                        if (z_ws != nullptr) {
+                            zr[nt][q] = (float) reinterpret_cast<const int32_t*>(zg)[zidx] * ((q >> 1) ? zws1 : zws0) * z_xs[c_t0 + t];
+                        } else {
+                            zr[nt][q] = zg[zidx];
+                        }
+                    }
                 }
             gm2[0] = gamma[c0 + gid]; gm2[1] = gamma[c0 + gid + 8];
             // this lane's two columns of each of its 8 tokens -> partial sums over the warp's 16 columns (the 8 gid lanes), 8 warps in rss

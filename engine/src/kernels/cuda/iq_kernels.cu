@@ -7050,7 +7050,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             }
             continue;
         }
-        if constexpr (MAX_NT == LDS_NT) {
+        if constexpr (MAX_NT == LDS_NT && !(NV16_SUB8 && TD == 18)) {
         if constexpr (kCanSub16) if (use_sub16) {
             // 16-lane sub-warp (2 rows/warp = 16 rows/pass x 4 passes = 64 rows), 100% active lanes + hoisted load!
             const int sub_row = (tid >> 4);   // 0..15 within block

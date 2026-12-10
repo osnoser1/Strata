@@ -1216,7 +1216,9 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
                                                                       float* __restrict__ attn, int cap,
                                                                       const float* __restrict__ gate_qf = nullptr,
                                                                       uint16_t* __restrict__ gate_o16 = nullptr,
-                                                                      int gate_ld = 0) {
+                                                                      int gate_ld = 0,
+                                                                      const float* __restrict__ gate_ws = nullptr,
+                                                                      const float* __restrict__ gate_xs = nullptr) {
     constexpr int RH = (G <= 8) ? 1 : 2;
     constexpr int NP = TWO_PART ? 2 : 3;
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -1490,26 +1492,33 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
     if constexpr (GATED) {
         const int bqi = blockIdx.x, bkvh = blockIdx.y;
         const size_t qf_base = ((size_t) bqi * (n_kv_heads * G) + (size_t) bkvh * G) * (size_t) (2 * HD);
+        const size_t col_base = (size_t) bkvh * G * (size_t) (2 * HD);
         const size_t o_base = (size_t) bqi * (size_t) gate_ld + (size_t) bkvh * (G * HD);
+        const float g_xs = gate_xs ? gate_xs[bqi] : 1.0f;
         auto sig_h = [](float v, float g) -> uint16_t {
             return __half_as_ushort(__float2half_rn(v * (1.0f / (1.0f + expf(-g)))));
+        };
+        auto ld_g = [&](int row, int d) -> float {
+            const size_t off = (size_t) row * (2 * HD) + HD + d;
+            return gate_ws ? ((float) reinterpret_cast<const int32_t*>(gate_qf)[qf_base + off] * gate_ws[col_base + off] * g_xs)
+                           : gate_qf[qf_base + off];
         };
         if constexpr (RH == 1) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
-                gate_o16[o_base + (size_t) gid * HD + d0] = sig_h(acc[j][0] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d0]);
-                gate_o16[o_base + (size_t) gid * HD + d1] = sig_h(acc[j][1] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d1]);
+                gate_o16[o_base + (size_t) gid * HD + d0] = sig_h(acc[j][0] * i0, ld_g(gid, d0));
+                gate_o16[o_base + (size_t) gid * HD + d1] = sig_h(acc[j][1] * i0, ld_g(gid, d1));
             }
         } else {
 #pragma unroll 1
             for (int j = 0; j < 8; ++j) {
                 const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
-                gate_o16[o_base + (size_t) gid * HD + d0] = sig_h(acc[j][0] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d0]);
-                gate_o16[o_base + (size_t) gid * HD + d1] = sig_h(acc[j][1] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d1]);
+                gate_o16[o_base + (size_t) gid * HD + d0] = sig_h(acc[j][0] * i0, ld_g(gid, d0));
+                gate_o16[o_base + (size_t) gid * HD + d1] = sig_h(acc[j][1] * i0, ld_g(gid, d1));
                 if (gid + 8 < G) {
-                    gate_o16[o_base + (size_t) (gid + 8) * HD + d0] = sig_h(acc[j][2] * i1, gate_qf[qf_base + (size_t) (gid + 8) * (2 * HD) + HD + d0]);
-                    gate_o16[o_base + (size_t) (gid + 8) * HD + d1] = sig_h(acc[j][3] * i1, gate_qf[qf_base + (size_t) (gid + 8) * (2 * HD) + HD + d1]);
+                    gate_o16[o_base + (size_t) (gid + 8) * HD + d0] = sig_h(acc[j][2] * i1, ld_g(gid + 8, d0));
+                    gate_o16[o_base + (size_t) (gid + 8) * HD + d1] = sig_h(acc[j][3] * i1, ld_g(gid + 8, d1));
                 }
             }
         }
@@ -1532,7 +1541,8 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
 template <bool GATED = false, bool TWO_PART = false>
 bool launch_i8v3_impl(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
-                 const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
+                 const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0,
+                 const float* gate_ws = nullptr, const float* gate_xs = nullptr) {
     static bool attr[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1556,7 +1566,9 @@ bool launch_i8v3_impl(const float* q, const QsaAttnPools& pools, const int32_t* 
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, GATED ? nullptr : (attn + q0 * s.n_head * HD), (int) cap,
             GATED ? (gate_qf + (size_t) q0 * s.n_head * 2 * HD) : nullptr,
-            GATED ? (gate_o16 + (size_t) q0 * gate_ld) : nullptr, (int) gate_ld);
+            GATED ? (gate_o16 + (size_t) q0 * gate_ld) : nullptr, (int) gate_ld,
+            GATED ? gate_ws : nullptr,
+            (GATED && gate_xs != nullptr) ? (gate_xs + q0) : nullptr);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1927,13 +1939,14 @@ bool launch_i8v3_nq2(const float* q, const QsaAttnPools& pools, const int32_t* i
 template <bool GATED = false>
 bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
-                 const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
+                 const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0,
+                 const float* gate_ws = nullptr, const float* gate_xs = nullptr) {
     static const bool nq2 = [] {
         const char* v = std::getenv("STRATA_PA_I8_NQ2");
         return v != nullptr && std::atoi(v) != 0;
     }();
     if constexpr (G == 8) {
-        if (nq2 && n_q >= 2) {
+        if (nq2 && n_q >= 2 && gate_ws == nullptr) {
             return launch_i8v3_nq2<GATED>(q, pools, ids, steps, cap, s, attn, n_q, st, gate_qf, gate_o16, gate_ld);
         }
     }
@@ -1941,8 +1954,8 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         const char* v = std::getenv("STRATA_PA_I8_2PART");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    if (two_part) return launch_i8v3_impl<GATED, true>(q, pools, ids, steps, cap, s, attn, n_q, st, gate_qf, gate_o16, gate_ld);
-    return launch_i8v3_impl<GATED, false>(q, pools, ids, steps, cap, s, attn, n_q, st, gate_qf, gate_o16, gate_ld);
+    if (two_part) return launch_i8v3_impl<GATED, true>(q, pools, ids, steps, cap, s, attn, n_q, st, gate_qf, gate_o16, gate_ld, gate_ws, gate_xs);
+    return launch_i8v3_impl<GATED, false>(q, pools, ids, steps, cap, s, attn, n_q, st, gate_qf, gate_o16, gate_ld, gate_ws, gate_xs);
 }
 
 
@@ -3847,8 +3860,9 @@ bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }
 
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
-                                 void* stream) {
+                                 void* stream, const float* qf_ws, const float* qf_xs) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (qf_ws != nullptr || qf_xs != nullptr) return false;
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
@@ -3859,8 +3873,8 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
         if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
         if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
             return false;
-        if (pools.k_pool != nullptr && pools.v_pool != nullptr && pools.k_q == nullptr && pools.k_q4 == nullptr &&
-            pools.v_q4 == nullptr && !qsa_pools_fp8(pools)) {
+        if (qf_ws == nullptr && pools.k_pool != nullptr && pools.v_pool != nullptr && pools.k_q == nullptr &&
+            pools.k_q4 == nullptr && pools.v_q4 == nullptr && !qsa_pools_fp8(pools)) {
             const int mode = pa_v3_mode();
             if (mode > 0 && pa_device_cc_v3() >= 80) {
                 cudaStream_t st = (cudaStream_t) stream;
@@ -3872,14 +3886,14 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
             pools.v_scale != nullptr && pools.k_q4 == nullptr && pools.v_q4 == nullptr) {
             static const bool v1 = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr;
             if (!v1 && pa_device_cc_v3() >= 80) {
-                return launch_i8v3<true>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
+                return launch_i8v3<true>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16, qf_ws, qf_xs);
             }
         }
     } else {
-        (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream;
+        (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream; (void) qf_ws; (void) qf_xs;
     }
 #else
-    (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream;
+    (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream; (void) qf_ws; (void) qf_xs;
 #endif
     return false;
 }

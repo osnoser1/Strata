@@ -31,7 +31,8 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, uint8_t* xa = nullptr);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
-                      int64_t ldx = 0, bool f16img = false);
+                      int64_t ldx = 0, bool f16img = false,
+                      const float* bo_ws = nullptr, const float* bo_xs = nullptr);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE, desktop sm_120 default on / =0 opt-out): returns whether the 1-block-per-token
 /// fused write / MoE-combine+write path is enabled on the current CUDA device.
 bool pf_fuse_combine_write_on();
@@ -40,7 +41,8 @@ bool pf_fuse_combine_write_on();
 bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                              const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
                              int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0,
-                             bool f16img = false);
+                             bool f16img = false,
+                             const float* bo_ws = nullptr, const float* bo_xs = nullptr);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE): fused FP32 moe_combine + gr_write_norm_rs (eliminates bo DRAM round-trip,
 /// 100% bit-exact vs moe_combine4_kernel + gr_write_norm_rs_kernel). Returns false if alignment / backend unsupported.
 bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
@@ -72,7 +74,8 @@ bool f16_range_read(float& max_abs, unsigned long long& over, bool reset);
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
 /// R[t, c, d] += bo[t, d] * 2 sigmoid(inj[t, c] / hc)   (inj has row stride inj_ld)
-void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
+void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream,
+              const float* bo_ws = nullptr, const float* bo_xs = nullptr);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 
@@ -81,12 +84,13 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream);
 /// The 4-tap causal conv + SiLU over the chunk (history [C][3] in, updated to the chunk's last three inputs), then
 /// the L2 norm of the q and k heads of every token.  h: [T, C].
-void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream);
+void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream,
+              const float* qkv_ws = nullptr, const float* qkv_xs = nullptr);
 /// The recurrence over the chunk, state in registers; y16[t] = rmsnorm(o) * gamma * sigmoid(z) in FP16 (what the
 /// out projection reads); y is FP32 scratch.
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream,
-                    int64_t ld16 = 0);   // ld16: y16's row stride (0 = 6144; S23 STRATA_PF_PAD pads it)
+                    int64_t ld16 = 0, const float* z_ws = nullptr, const float* z_xs = nullptr);
 /// The kernels behind gdn_recurrence, for the parity test: 0 = the column-split kernels + the norm kernel (or the
 /// one-block-per-head kernel under STRATA_GDN_REC_HEADS), 1 = four lanes per column (no barrier per token) + the grid-stride norm, 2 = the
 /// one-block-per-head kernel (its fused norm rounds differently).  0 and 1 give the same bits.  On HIP, 0 and 1 run the opt-in
@@ -119,7 +123,9 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
 /// the Volta prompt experts: SwiGLU of gate/up rows (gate first, or interleaved) to FP16, saturated like swiglu_interleaved
 void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream,
+                 const float* g_ws = nullptr, const float* g_xs = nullptr,
+                 const float* u_ws = nullptr, const float* u_xs = nullptr);
 /// CUDA (STRATA_PF_SG_DOT, opt-in =1, default 0): y[t] = sum_{d=0..N-1} bf16(x16[t, d]) * bf16(w16[d])
 /// in FP32 accumulate (vectorized BF16 GEMV for the shared-expert scalar gate, replacing N=1 cublasGemmEx). Returns false elsewhere.
 bool bf16_dot_rows(const uint16_t* x16, const uint16_t* w16, float* y, int64_t T, void* stream);
@@ -142,7 +148,8 @@ void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, co
                    void* stream);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
 /// part of moe_combine, written before the routed experts are known.
-void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream);
+void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream,
+                     const float* sh_ws = nullptr, const float* sh_xs = nullptr);
 /// Layer-major prefill: one expert group's rows added into the super-chunk's accumulator, per token in a fixed order
 /// (deterministic, no atomics): for each u < n_u, acc[u_tok[u], :] += sum_{j in [u_off[u], u_off[u+1])} u_w[j] *
 /// Dm[u_rows[j], :].  The sum runs in the group's row order, not moe_combine's k order (FP32 rounding only).
@@ -182,11 +189,12 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 /// 64 dims at position pos0 + t.  `in` and `out` may be the same buffer.
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
-                   void* stream);
+                   void* stream, const float* in_ws = nullptr, const float* in_xs = nullptr);
 /// q_full [T, n_head, 2 * head_dim] (q | gate per head) -> q [T, n_head, head_dim]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
 /// out16[t, h, d] = fp16(attn[t, h, d] * sigmoid(q_full[t, h, head_dim + d])). ld16 = 0 selects packed rows.
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0);
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0,
+               const float* qf_ws = nullptr, const float* qf_xs = nullptr);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
 /// (`k_pool`/`v_pool`) or INT8 codes + FP16 scale per 64 (`k_q`...), the decode append's arithmetic.
@@ -194,7 +202,8 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host = nullptr,
-               const strata::kernels::KvHostPools* stage = nullptr);
+               const strata::kernels::KvHostPools* stage = nullptr,
+               const float* v_ws = nullptr, const float* v_xs = nullptr);
 
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);

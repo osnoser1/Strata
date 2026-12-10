@@ -56,7 +56,8 @@ public:
     /// R28/R29 (STRATA_PF_GEMM_W8A8=1|2): per-row symmetric FP16/BF16 -> INT8 quantization + W8A8 INT8->INT32 cuBLAS GEMM (96 TOPS on sm_86).
     void quant_f16_to_i8(const uint16_t* src, int8_t* dst, float* scales, int64_t rows, int64_t cols);
     bool w8a8_f16(const uint16_t* X, const int8_t* W_i8, const float* W_scale, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, void* x_scratch, size_t x_scratch_bytes, bool x_cached = false);
+                  int64_t ldy, void* x_scratch, size_t x_scratch_bytes, bool x_cached = false,
+                  bool skip_rescale = false, float* x_scale_dst = nullptr);
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).

@@ -10195,15 +10195,26 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             };
             LayerW16Slot lw_slots[7];
             int64_t lw_off = 0;
-            size_t lw_i8_off = 0;
-            const uint16_t* lw_last_x = nullptr;
-            int64_t lw_last_t = 0, lw_last_k = 0;
-            size_t lw_last_xoff = 0;
             static const bool pf_gemm_w8a8 = [] {
                 const char* e = std::getenv("STRATA_PF_GEMM_W8A8");
                 return e != nullptr && std::atoi(e) != 0;
             }();
-            auto lw_proj = [&](const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name, int slot_idx) -> bool {
+            static const bool pf_w8a8_fuse = [] {
+                const char* e = std::getenv("STRATA_PF_W8A8_FUSE");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            // R33 (P3): reserve 64 KiB at start of gemm scratch for two deferred x_scale buffers (T <= 8192 each).
+            constexpr size_t kLwXsSlotBytes = 32768u;
+            size_t lw_i8_off = (pf_gemm_w8a8 && pf_w8a8_fuse) ? (2u * kLwXsSlotBytes) : 0u;
+            const uint16_t* lw_last_x = nullptr;
+            int64_t lw_last_t = 0, lw_last_k = 0;
+            size_t lw_last_xoff = 0;
+            int lw_last_xs_slot = -1;
+            auto lw_proj = [&](const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T,
+                               const std::string& name, int slot_idx, int defer_xs_slot = -1,
+                               const float** out_ws = nullptr, const float** out_xs = nullptr) -> bool {
+                if (out_ws) *out_ws = nullptr;
+                if (out_xs) *out_xs = nullptr;
 #if !defined(STRATA_USE_HIP)
                 static const int pf_dense_i8 = [] {
                     const char* e = std::getenv("STRATA_PF_DENSE_I8_TC");
@@ -10237,19 +10248,51 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             m.gemm.quant_f16_to_i8(tmp_f16, sl.w_i8, sl.w_scale, w->ne1, w->ne0);
                             lw_i8_off += need_i8;
                             lw_last_x = nullptr;
+                            lw_last_xs_slot = -1;
                             sl.is_i8 = true;
                             sl.ready = true;
+                        } else if (lw_i8_off + need_i8 + (size_t) w->ne0 * 2u * 64u <= sc_total) {
+                            const size_t avail_tmp = sc_total - (lw_i8_off + need_i8);
+                            const int64_t strip_rows = std::min<int64_t>(w->ne1, (int64_t) (avail_tmp / ((size_t) w->ne0 * 2u)));
+                            if (strip_rows >= 64) {
+                                uint16_t* const tmp_f16 = m.gemm.scratch() + (m.gemm.scratch_elems() - strip_rows * w->ne0);
+                                sl.w_i8 = reinterpret_cast<int8_t*>(sc_base + lw_i8_off);
+                                sl.w_scale = reinterpret_cast<float*>(sc_base + lw_i8_off + w_i8_bytes);
+                                for (int64_t r0 = 0; r0 < w->ne1; r0 += strip_rows) {
+                                    const int64_t nr = std::min<int64_t>(strip_rows, w->ne1 - r0);
+                                    strata::kernels::dequant_f16(w->native_type, w->native_data, r0, nr, w->ne0, tmp_f16, cs);
+                                    m.gemm.quant_f16_to_i8(tmp_f16, sl.w_i8 + r0 * w->ne0, sl.w_scale + r0, nr, w->ne0);
+                                }
+                                lw_i8_off += need_i8;
+                                lw_last_x = nullptr;
+                                lw_last_xs_slot = -1;
+                                sl.is_i8 = true;
+                                sl.ready = true;
+                            }
                         }
                     }
                     if (sl.ready && sl.is_i8) {
                         const size_t x_room = sc_total > lw_i8_off ? sc_total - lw_i8_off : 0;
-                        const bool x_hit = (X == lw_last_x && T == lw_last_t && w->ne0 == lw_last_k && lw_i8_off == lw_last_xoff);
+                        const bool want_defer = pf_w8a8_fuse && defer_xs_slot >= 0 && defer_xs_slot < 2 &&
+                                                out_ws != nullptr && out_xs != nullptr &&
+                                                (size_t) T * sizeof(float) <= kLwXsSlotBytes;
+                        float* const xs_dst = want_defer
+                                                  ? reinterpret_cast<float*>(sc_base + (size_t) defer_xs_slot * kLwXsSlotBytes)
+                                                  : nullptr;
+                        const int cur_xs_slot = want_defer ? defer_xs_slot : -1;
+                        const bool x_hit = (X == lw_last_x && T == lw_last_t && w->ne0 == lw_last_k &&
+                                            lw_i8_off == lw_last_xoff && cur_xs_slot == lw_last_xs_slot);
                         if (m.gemm.w8a8_f16(X, sl.w_i8, sl.w_scale, Y, T, w->ne1, w->ne0, 0,
-                                            sc_base + lw_i8_off, x_room, x_hit)) {
+                                            sc_base + lw_i8_off, x_room, x_hit, want_defer, xs_dst)) {
                             lw_last_x = X;
                             lw_last_t = T;
                             lw_last_k = w->ne0;
                             lw_last_xoff = lw_i8_off;
+                            lw_last_xs_slot = cur_xs_slot;
+                            if (want_defer) {
+                                *out_ws = sl.w_scale;
+                                *out_xs = xs_dst;
+                            }
                             return true;
                         }
                     }
@@ -10580,6 +10623,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                           (int64_t) tap_lm.size() * N, N, 1, (int) (T - lo), cs);
                     }
 #endif
+                    lw_last_x = nullptr;
+                    const float* bo_ws = nullptr;
+                    const float* bo_xs = nullptr;
                     if (half == 0 && !core::is_qsa_layer(g, l)) {
                         // ======================= GDN (run_impl's) =======================
                         const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
@@ -10592,8 +10638,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ssp->flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                        if (!lw_proj(wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), 0)) return false;
-                        if (!lw_proj(wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), 1)) return false;
+                        const float *qkv_ws = nullptr, *qkv_xs = nullptr, *z_ws = nullptr, *z_xs = nullptr;
+                        if (!lw_proj(wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), 0, 0, &qkv_ws, &qkv_xs)) return false;
+                        if (!lw_proj(wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), 1, 0, &z_ws, &z_xs)) return false;
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         pt.mark(kPfGdnConv, cs);
@@ -10603,12 +10650,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
 #endif
-                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs, qkv_ws, qkv_xs);
                         pt.mark(kPfGdnRec, cs);
                         if (!fused_gdn)
-                            gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                            gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs, 0, z_ws, z_xs);
                         pt.mark(kPfGdnOut, cs);
-                        if (!lw_proj(wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), 2)) return false;
+                        if (!lw_proj(wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), 2, 1, &bo_ws, &bo_xs)) return false;
                         ++gdn_index;
                     } else if (half == 0) {
                         // ======================= QSA (run_impl's, without its debug dumps) =======================
@@ -10622,13 +10669,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               *wikn = need(v, "indexer.k_norm.weight", err);
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                         pt.mark(kPfQsa, cs);
-                        if (!lw_proj(wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), 0)) return false;
-                        if (!lw_proj(wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), 1)) return false;
-                        if (!lw_proj(wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), 2)) return false;
+                        const float *k_ws = nullptr, *k_xs = nullptr, *v_ws = nullptr, *v_xs = nullptr, *q_ws = nullptr, *q_xs = nullptr;
+                        const int k_slot = qsa_fuse_nr() ? 0 : -1;
+                        const int v_slot = (!st.kv_hybrid && !st.kv_rot && !st.kv_q4) ? 0 : -1;
+                        const int q_slot = qsa_fuse_nr() ? 0 : -1;
+                        if (!lw_proj(wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), 0, k_slot, &k_ws, &k_xs)) return false;
+                        if (!lw_proj(wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), 1, v_slot, &v_ws, &v_xs)) return false;
+                        if (!lw_proj(wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), 2, q_slot, &q_ws, &q_xs)) return false;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (qsa_fuse_nr()) {
-                            rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data, T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs);
+                            rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data, T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs, k_ws, k_xs);
                         } else {
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
@@ -10678,7 +10729,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             else
                                 kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                           st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs,
-                                          host_w, staged ? &m.stage : nullptr);
+                                          host_w, staged ? &m.stage : nullptr, v_ws, v_xs);
                             if (host_by_dma) {
                                 kv_dirty_p0 = kv_dirty_p0 < 0 ? p0 : std::min(kv_dirty_p0, p0);
                                 kv_dirty_p1 = std::max(kv_dirty_p1, p0 + T);
@@ -10692,7 +10743,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         }
                         if (qsa_fuse_nr()) {
-                            rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
+                            rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs, q_ws, q_xs);
                         } else {
                             split_q(m.Qf, m.q, T, cs);
                             rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
@@ -10786,7 +10837,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                            strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.Qf, m.attn_h, ZV, T, cs);
+                                                                                        m.Qf, m.attn_h, ZV, T, cs, q_ws, q_xs);
                         if (!gated) pooled16_ready = 0;
                         if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, cs)))
@@ -10802,8 +10853,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             kv_released_recorded = true;
                         }
                         pt.mark(kPfQsa, cs);
-                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
-                        if (!lw_proj(wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), 3)) return false;
+                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs, 0, q_ws, q_xs);
+                        if (!lw_proj(wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), 3, 1, &bo_ws, &bo_xs)) return false;
                         ++qsa_index;
                     } else {
                         // ======================= the FFN half: router + shared expert now, the experts later =========
@@ -10825,10 +10876,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             cudaEventRecord(lb.ev_idsw_d2h, m.copy);
                             idsw_async = true;
                         }
-                        if (!lw_proj(wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), 4)) return false;
-                        if (!lw_proj(wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), 5)) return false;
-                        swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);
-                        if (!lw_proj(wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), 6)) return false;
+                        const float *sg_ws = nullptr, *sg_xs = nullptr, *su_ws = nullptr, *su_xs = nullptr, *sd_ws = nullptr, *sd_xs = nullptr;
+                        if (!lw_proj(wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), 4, 0, &sg_ws, &sg_xs)) return false;
+                        if (!lw_proj(wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), 5, 0, &su_ws, &su_xs)) return false;
+                        swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs, sg_ws, sg_xs, su_ws, su_xs);
+                        if (!lw_proj(wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), 6, 1, &sd_ws, &sd_xs)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         bool sg_done = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -10839,7 +10891,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                             if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
                         }
-                        moe_shared_init(m.shared, m.sg, acc, T, cs);
+                        moe_shared_init(m.shared, m.sg, acc, T, cs, sd_ws, sd_xs);
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
                     // ---- the attention half's write, fused with the FFN half's norm (run_impl's F-2)
@@ -10858,18 +10910,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 win->ne0 == D && win->ne1 == HC) {
                                 wrote = gr_write_norm_rs_inject(m.R, m.bo, inj_cur, HC, (const float*) wnn->data,
                                                                 (const uint16_t*) win->data, EPS, m.grs, m.xn16, m.inj,
-                                                                T, cs, m.xn16_lo);
+                                                                T, cs, m.xn16_lo, 0, false, bo_ws, bo_xs);
                                 if (wrote) { inj_cur = m.inj; inj_ready = true; }
                             }
                         }
 #endif
                         if (!wrote) {
                             gr_write_norm_rs(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs,
-                                             m.xn16_lo);
+                                             m.xn16_lo, 0, false, bo_ws, bo_xs);
                         }
                         normed = true;
                     } else {
-                        gr_write(m.R, m.bo, inj_cur, HC, T, cs);
+                        gr_write(m.R, m.bo, inj_cur, HC, T, cs, bo_ws, bo_xs);
                     }
                 }
                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done

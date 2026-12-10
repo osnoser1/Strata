@@ -1514,16 +1514,19 @@ void Gemm::quant_f16_to_i8(const uint16_t* src, int8_t* dst, float* scales, int6
 }
 
 bool Gemm::w8a8_f16(const uint16_t* X, const int8_t* W_i8, const float* W_scale, float* Y, int64_t T, int64_t N,
-                    int64_t K, int64_t ldy, void* x_scratch, size_t x_scratch_bytes, bool x_cached) {
+                    int64_t K, int64_t ldy, void* x_scratch, size_t x_scratch_bytes, bool x_cached,
+                    bool skip_rescale, float* x_scale_dst) {
 #if !defined(__HIPCC__)
     if (T <= 0 || N <= 0 || K <= 0 || (N & 3) != 0 || (K & 3) != 0) return false;
     if (ldy <= 0) ldy = N;
     if ((ldy & 3) != 0) return false;
     const size_t x_i8_bytes = ((size_t) T * (size_t) K + 255u) & ~255u;
-    const size_t x_s_bytes = (size_t) T * sizeof(float);
+    const size_t x_s_bytes = x_scale_dst != nullptr ? 0u : ((size_t) T * sizeof(float));
     if (x_scratch == nullptr || x_i8_bytes + x_s_bytes > x_scratch_bytes) return false;
     int8_t* X_i8 = static_cast<int8_t*>(x_scratch);
-    float* X_scale = reinterpret_cast<float*>(static_cast<uint8_t*>(x_scratch) + x_i8_bytes);
+    float* X_scale = x_scale_dst != nullptr
+                         ? x_scale_dst
+                         : reinterpret_cast<float*>(static_cast<uint8_t*>(x_scratch) + x_i8_bytes);
     if (!x_cached) {
         quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
             reinterpret_cast<const __half*>(X), X_i8, X_scale, T, K);
@@ -1534,13 +1537,15 @@ bool Gemm::w8a8_f16(const uint16_t* X, const int8_t* W_i8, const float* W_scale,
         W_i8, CUDA_R_8I, (int) K, X_i8, CUDA_R_8I, (int) K, &i0, Y, CUDA_R_32I, (int) ldy,
         CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
     if (st != CUBLAS_STATUS_SUCCESS) return false;
-    const int64_t n4 = N >> 2;
-    const dim3 grid((unsigned) ((n4 + 255) / 256), (unsigned) T);
-    w8a8_rescale_i32_to_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream_>>>(Y, W_scale, X_scale, T, N, ldy);
+    if (!skip_rescale) {
+        const int64_t n4 = N >> 2;
+        const dim3 grid((unsigned) ((n4 + 255) / 256), (unsigned) T);
+        w8a8_rescale_i32_to_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream_>>>(Y, W_scale, X_scale, T, N, ldy);
+    }
     return true;
 #else
     (void) X; (void) W_i8; (void) W_scale; (void) Y; (void) T; (void) N; (void) K; (void) ldy;
-    (void) x_scratch; (void) x_scratch_bytes;
+    (void) x_scratch; (void) x_scratch_bytes; (void) x_cached; (void) skip_rescale; (void) x_scale_dst;
     return false;
 #endif
 }
