@@ -863,14 +863,16 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
                                                          const float* __restrict__ w, float* __restrict__ h, int64_t T,
                                                          float eps,
                                                          const float* __restrict__ qkv_ws = nullptr,
-                                                         const float* __restrict__ qkv_xs = nullptr) {
+                                                         const float* __restrict__ qkv_xs = nullptr,
+                                                         int head_off = 0) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t by = (int64_t) (gridDim.y - 1 - blockIdx.y);
     const int64_t tb = (by * 4 + warp) * CONVW_TOK;
     if (tb >= T) return;
     const int64_t te = tb + CONVW_TOK < T ? tb + CONVW_TOK : T;
-    const int c0 = blockIdx.x * 128 + lane * 4;
-    const bool norm = blockIdx.x < 2 * HK;   // q / k heads
+    const int head = (int) blockIdx.x + head_off;
+    const int c0 = head * 128 + lane * 4;
+    const bool norm = head < 2 * HK;   // q / k heads
     float wr[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -1800,8 +1802,18 @@ struct GdnTcNorm {
     const float* z_ws = nullptr;
     const float* z_xs = nullptr;
 };
+struct GdnTcFusedQk {
+    float* history;
+    const float* qkv;
+    const float* conv_w;
+    float* hbuf;
+    float l2eps;
+    const float* qkv_ws;
+    const float* qkv_xs;
+};
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                       cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1) {
+                       cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1,
+                       const GdnTcFusedQk* fqk = nullptr) {
     if (T <= 0) return cudaSuccess;
     {
         int dev = 0, major = 0, sms = 0, smem = 0;
@@ -1855,10 +1867,21 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         }
         if (bin80_ok[dev] < 0) return cudaErrorNotSupported;
     }
+    if (fqk != nullptr) {
+        // V-only conv + SiLU (leaves old history intact for gdn_tc_prep_kernel's fused Q/K conv)
+        gdn_conv_w_kernel<<<dim3(HV, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0, s>>>(
+            fqk->history, fqk->qkv, fqk->conv_w, fqk->hbuf, T, fqk->l2eps, fqk->qkv_ws, fqk->qkv_xs, 2 * HK);
+    }
     const bool use_8c4 = tiles == 4 && split && !nm && np == 3 && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
-        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, np == 3);
+        if (fqk != nullptr) {
+            gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(
+                h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, np == 3,
+                fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, fqk->qkv_ws, fqk->qkv_xs);
+        } else {
+            gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, np == 3);
+        }
         if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
             gdn_tc_scan_8c_kernel<4><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmemSplit<4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (tiles == 2 && split && !nm && np == 3) {
@@ -1877,6 +1900,9 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             gdn_tc_scan_kernel<false, true><<<HV, GTC_CW * 32, kTcScanSmemSplitNP<3>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else
             gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+    }
+    if (fqk != nullptr) {
+        gdn_conv_hist_kernel<<<C / 128, 128, 0, s>>>(fqk->history, fqk->qkv, T, fqk->qkv_ws, fqk->qkv_xs);
     }
     return cudaSuccess;
 }
@@ -4248,12 +4274,50 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 /// recurrence kernels write; `z`/`gamma` are not read.
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
-                               uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16,
+                               const float* qkv_ws, const float* qkv_xs,
+                               const float* z_ws, const float* z_xs) {
 #if defined(__HIPCC__)
+    (void) qkv_ws; (void) qkv_xs; (void) z_ws; (void) z_xs;
     return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16);
 #else
-    (void) history; (void) qkv; (void) conv_w; (void) hbuf; (void) state; (void) gate; (void) beta; (void) z; (void) gamma; (void) eps;
-    (void) l2eps; (void) y; (void) y16; (void) T; (void) stream; (void) ld16;
+    static const bool fuse_qk = [] {
+        const char* v = std::getenv("STRATA_GDN_FUSE_QK");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool tc_on = [] {
+        const char* v = std::getenv("STRATA_GDN_TC");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool serial_conv = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;
+    static const bool serial_rec = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    if (serial_conv || serial_rec || gdn_probe_get() != nullptr) return false;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const int64_t eff_ld16 = ld16 > 0 ? ld16 : (int64_t) HV * S;
+    if (fuse_qk && tc_on && T >= kGdnTcMin) {
+        static const bool tc_fuse = [] { const char* v = std::getenv("STRATA_GDN_TC_FUSE"); return v == nullptr || std::atoi(v) != 0; }();
+        static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
+        const GdnTcNorm tcn = {z, gamma, eps, y16, eff_ld16, z_ws, z_xs};
+        const int tcl = gdn_tc_tiles();
+        const GdnTcNorm* tcnp = tc_fuse && tcl == 1 ? &tcn : nullptr;
+        const GdnTcFusedQk fqk = {history, qkv, conv_w, hbuf, l2eps, qkv_ws, qkv_xs};
+        cudaError_t e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, false, 3, nullptr, 1, &fqk);
+        bool normed = false;
+        if (e != cudaSuccess) {
+            e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, true, tc_np, tcnp, tcl, &fqk);
+            if (e == cudaSuccess) normed = (tcnp != nullptr);
+        }
+        if (e == cudaSuccess) {
+            if (!normed) {
+                if (gdn_norm_warp_ok())
+                    gdn_out_norm_warp4_kernel<<<dim3((unsigned) T, HV / 4), S, 0, cs>>>(z, gamma, eps, y, y16, eff_ld16, z_ws, z_xs);
+                else
+                    gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, cs>>>(z, gamma, eps, y, y16, eff_ld16, z_ws, z_xs);
+            }
+            check("gdn_conv_recurrence_fused(tc)");
+            return true;
+        }
+    }
     return false;
 #endif
 }

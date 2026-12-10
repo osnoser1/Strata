@@ -1788,7 +1788,7 @@ struct Prefill::Impl {
     strata::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
     cudaStream_t kv_copy = nullptr;
-    cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
+    cudaEvent_t kv_released = nullptr, kv_ready = nullptr, kv_appended = nullptr, kv_unstage_done = nullptr;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};
@@ -1984,6 +1984,8 @@ void Prefill::release() {
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
+    if (impl_->kv_appended) cudaEventDestroy(impl_->kv_appended);
+    if (impl_->kv_unstage_done) cudaEventDestroy(impl_->kv_unstage_done);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
     if (impl_->lm.dev && !impl_->lm.borrowed) cudaFree(impl_->lm.dev);
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
@@ -10368,6 +10370,29 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return false;
     }
 #endif
+    static const bool kv_prefetch_lm = [] {
+        const char* e = std::getenv("STRATA_KV_PREFETCH");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    static const bool kv_unstage_async_lm = [] {
+        const char* e = std::getenv("STRATA_KV_UNSTAGE_ASYNC");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if ((kv_prefetch_lm || kv_unstage_async_lm) && m.stage.present()) {
+        if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
+            (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
+            (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess) ||
+            (!m.kv_appended && cudaEventCreateWithFlags(&m.kv_appended, cudaEventDisableTiming) != cudaSuccess) ||
+            (!m.kv_unstage_done && cudaEventCreateWithFlags(&m.kv_unstage_done, cudaEventDisableTiming) != cudaSuccess)) {
+            (void) cudaGetLastError();
+        }
+    }
+    struct LmKvDrain {
+        cudaStream_t stream;
+        ~LmKvDrain() { if (stream) cudaStreamSynchronize(stream); }
+    } lm_kv_drain{m.kv_copy};
+    bool kv_released_recorded = false;
+    bool kv_unstage_pending = false;
     for (size_t sci = 0; sci < supers.size(); ++sci) {
         const std::vector<LmSub>& subs = supers[sci];
         int64_t Sn = 0;
@@ -10385,7 +10410,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         ++lm_supers;
         lm_mid_ = true;
         int64_t kv_prefetched_layer = -1, kv_prefetched_seg = -1;
-        bool kv_released_recorded = false;
         bool single_seg = nc > 0;
         for (int64_t c = 1; c < nc && single_seg; ++c)
             if (subs[(size_t) c].seg != subs[0].seg) single_seg = false;
@@ -10638,7 +10662,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
             // Overlap next QSA layer's kv_stage_from_host onto m.kv_copy during GDN layer l (when l+1 is QSA)
-            if (single_seg && l < LE && l + 1 < LE && !core::is_qsa_layer(g, l) && core::is_qsa_layer(g, l + 1) &&
+            if (kv_prefetch_lm && single_seg && l < LE && l + 1 < LE && !core::is_qsa_layer(g, l) && core::is_qsa_layer(g, l + 1) &&
                 m.kv_copy != nullptr && m.kv_released != nullptr && m.kv_ready != nullptr && m.stage.present()) {
                 const int64_t seg0 = subs[0].seg;
                 const core::QsaState& st_next = ss_of((size_t) seg0)->qsa_states[qsa_index0];
@@ -11121,11 +11145,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         pt.mark(kPfGdnConv, cs);
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
-                        bool fused_gdn = false;
-#if defined(STRATA_USE_HIP)
-                        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
-#endif
+                        bool fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                                                   (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0,
+                                                                   qkv_ws, qkv_xs, z_ws, z_xs);
                         if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs, qkv_ws, qkv_xs);
                         pt.mark(kPfGdnRec, cs);
                         if (!fused_gdn)
@@ -11166,7 +11188,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (kv_prefetched_layer == l && kv_prefetched_seg == sub.seg) {
                                 cudaStreamWaitEvent(cs, m.kv_ready, 0);
                                 kv_prefetched_layer = -1;
+                                kv_unstage_pending = false;
                             } else {
+                                if (kv_unstage_pending && m.kv_unstage_done != nullptr) {
+                                    cudaStreamWaitEvent(cs, m.kv_unstage_done, 0);
+                                    kv_unstage_pending = false;
+                                }
                                 strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                                                     core::qsa_kv_format(st),
                                                                     (p0 + s.page_size - 1) / s.page_size, s, cs);
@@ -11210,9 +11237,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 kv_dirty_p0 = kv_dirty_p0 < 0 ? p0 : std::min(kv_dirty_p0, p0);
                                 kv_dirty_p1 = std::max(kv_dirty_p1, p0 + T);
                                 if (c + 1 == nc || subs[(size_t) (c + 1)].seg != sub.seg) {
-                                    strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
-                                                                        core::qsa_kv_format(st), kv_dirty_p0 / s.page_size,
-                                                                        (kv_dirty_p1 + s.page_size - 1) / s.page_size, s, cs);
+                                    if (kv_unstage_async_lm && c + 1 == nc && m.kv_copy != nullptr &&
+                                        m.kv_appended != nullptr && m.kv_unstage_done != nullptr) {
+                                        cudaEventRecord(m.kv_appended, cs);
+                                        cudaStreamWaitEvent(m.kv_copy, m.kv_appended, 0);
+                                        strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                            core::qsa_kv_format(st), kv_dirty_p0 / s.page_size,
+                                                                            (kv_dirty_p1 + s.page_size - 1) / s.page_size, s, m.kv_copy);
+                                        cudaEventRecord(m.kv_unstage_done, m.kv_copy);
+                                        kv_unstage_pending = true;
+                                    } else {
+                                        strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                            core::qsa_kv_format(st), kv_dirty_p0 / s.page_size,
+                                                                            (kv_dirty_p1 + s.page_size - 1) / s.page_size, s, cs);
+                                    }
                                     kv_dirty_p0 = -1;
                                     kv_dirty_p1 = -1;
                                 }
